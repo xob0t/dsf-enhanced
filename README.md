@@ -13,7 +13,7 @@ Mods for Driver: San Francisco on PC (exe version 1.04). Each [release](https://
 - Raises detail. Traffic cars stay at full detail out to their draw distance, traffic spawns up to 500 m away, and sun shadows use 3072x3072 shadow maps instead of 1536x1536.
 - Shrinks the flares of distant brake and position lamps to small dots.
 - Shows your passengers in the cockpit view. The game hides them, so after a Shift into a full car they vanish.
-- In the garage, Up and Down switch to the previous or next maker while a maker's cars are open.
+- In the garage, Up and Down switch to the previous or next maker while a maker's cars are open. (experimental)
 - Plays Film Director replays without the "old film" overlay (grey-green tint, scratches, dust).
 - Skips the legal-screen wait and the prompt about Ubisoft's servers, which are gone.
 - Raises engine limits that bigger maps and car packs crash on. Without this, entering Film Director with worldlod's map crashes.
