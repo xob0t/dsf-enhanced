@@ -160,15 +160,20 @@ def test_the_halves_of_a_narrow_quad_are_not_duplicates():
 
 
 def test_tilted_and_straddling_faces_are_pushed_off_the_shell():
-    shells = walls.Shells.of(corners(*quad(0, 10, 0, 10, 0)), 0.3)
-    # tilted 10 degrees around Y, crossing z = 0 from -0.05 m to +0.30 m
+    offset = 0.3
+    shells = walls.Shells.of(corners(*quad(0, 10, 0, 10, 0)), offset)
+    # Tilted 10 degrees around Y, 3 m wide: crosses z = 0 from -0.05 m to +0.47 m.
+    # Its furthest corner exceeds `offset` (0.3 m) while staying within overlap.coplanar's
+    # `2 * offset` (0.6 m) distance bound, exercising the nearest-corner flagging check.
     theta = np.radians(10.0)
-    dx = 2.0 * np.cos(theta)
-    dz = 2.0 * np.sin(theta)
+    dx = 3.0 * np.cos(theta)
+    dz = 3.0 * np.sin(theta)
     p = np.array([(2.0, 2.0, -0.05), (2.0 + dx, 2.0, -0.05 + dz), (2.0 + dx, 4.0, -0.05 + dz), (2.0, 4.0, -0.05)])
+    assert p[:, 2].max() > offset
+    assert np.abs(p[:, 2]).max() <= 2 * offset
     t = np.array([[0, 1, 2], [0, 2, 3]])
-    (move,) = walls.plan([walls.Piece(0, 1, p, t, walls=True)], shells, 0.3).moves
-    assert (p[:, 2] + move[:, 2]).min() >= 0.3 * walls.SLACK
+    (move,) = walls.plan([walls.Piece(0, 1, p, t, walls=True)], shells, offset).moves
+    assert (p[:, 2] + move[:, 2]).min() >= offset * walls.SLACK
 
 
 def test_recessed_face_dragged_onto_a_shell_is_cleared_on_retry():
@@ -177,8 +182,6 @@ def test_recessed_face_dragged_onto_a_shell_is_cleared_on_retry():
     shells = walls.Shells.of(corners(*quad(0, 10, 0, 10, 0)), 0.3)
     p1, t1 = quad(1, 3, 2, 4, 0.01)
     p2, t2 = quad(5, 7, 2, 4, -0.35)
-    plan = walls.plan(
-        [walls.Piece(0, 1, p1, t1, walls=True), walls.Piece(0, 1, p2, t2, walls=True)], shells, 0.3
-    )
+    plan = walls.plan([walls.Piece(0, 1, p1, t1, walls=True), walls.Piece(0, 1, p2, t2, walls=True)], shells, 0.3)
     z2 = (p2[:, 2] + plan.moves[1][:, 2]).min()
     assert z2 >= 0.3 * walls.SLACK - 0.1  # capped at 2 * offset = 0.6 m -> z2 = +0.25 m (off the shell)

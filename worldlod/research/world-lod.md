@@ -543,11 +543,24 @@ and a follow-up driving session (`2026-12-27`) exposed four distinct issues:
   `0x2D574C44`) and kept stock sea/trees (~2 MB total).
 - **Switch `WLD` vs `WLS` by Shift level with cache invalidation and stock
   lightmap restoration (`src/world_base.inl`,
-  `[Quality] HideFarBakeWhereLoaded=1`).** Reads the active players'
-  current/requested Zap level (`EngineSingleton` `0xFE7228` -> `+0x678` player
-  array, stride `0xEE4`, `+0x39C` `PlayerZapState`, `+0x14` current / `+0x18`
-  requested).
-  - At street level and low Shift (`level < 4`):
+  `[Quality] HideFarBakeWhereLoaded=1`).** Reads each rendering viewport's own
+  player Zap level (`sector + 0x04` / `ShiftRenderCache` key bit 31, populated
+  from `ShiftRenderOwner_GetActiveViewportIndexClamped` `0x697CF0` via
+  `ShiftRequest_Activate` `0x6B8A75` and `ShiftRequest_StoreActiveRenderConfig`
+  `0x6B94B0`) from `EngineSingleton` (`0xFE7228` -> `+0x678` player array,
+  stride `0xEE4`, `+0x39C` `PlayerZapState`, `+0x14` current / `+0x18`
+  requested), with per-player `g_cell_detail_drawn_at` timestamps and cache
+  generations so split-screen viewports operate independently without
+  cross-viewport interference. All 8 hook call sites are validated before
+  patching and installed atomically (with rollback on any failure).
+  - Stock maps incur zero `GEGR` cache evictions: `GEGR` eviction and `BASE
+    SHIFT` filtering are gated on `g_worldlod_map_detected` (set on the first
+    `WLD`/`WLS` submodel seen via `g_ModelBoundsTable` `0x113A1F8` or enqueue).
+  - Older `worldlod` archives lacking `WLS` are handled per terrain part: while
+    driving (`level < 4`), `WLD` is skipped only in `loaded && drawn` cells and
+    kept in unloaded distant cells (avoiding terrain holes), with a one-time
+    log warning recommending a rebuild.
+  - At street level and low Shift (`level < 4`) on current `worldlod` maps:
     - `ProxyEnqueueSubmodel` (`0x6BA880`, callers `0x6BABA6`/`0x6BAC1B`/`0x6BAC70`)
       skips all `WLD` submodels everywhere, and also skips `WLS`
       (`VertColourLowPolyTerrrain`) in `loaded && drawn` cells (where `GEIR`
@@ -557,18 +570,24 @@ and a follow-up driving session (`2026-12-27`) exposed four distinct issues:
       distant cells.
     - `ProxyResolveLightmapParamBlock` (`0x6BB1A0` -> `0x6BA750`) restores each
       terrain part's exact stock `part.trailer` (`model + 0x5C`, OR of non-`WLD`
-      flags — `0x1` or `0x5`, 0/408 mismatches) on a local copy so `WLD`'s
-      `0x02`/`0x08` building-lightmap bits don't bind building lightmaps onto
-      `WLS` terrain or stock sea/trees while driving.
-    - `ProxyRenderCacheLookup` (`0x6BB535` -> `0xBB67C0`) stamps
-      `g_cell_detail_drawn_at` on `GEIR` cache hits (`(key & 0xFFFF) != 0xFFFF`,
-      `col < 29`, `row < 64`) so cached `GEIR` cells stay marked `drawn`, and
-      evicts `GEGR` keys (`(key & 0xFFFF) == 0xFFFF`) via
-      `ShiftRenderCache_EvictEntry` (`0xBB68B0`) before lookup while driving so
-      loaded/drawn cell changes take effect immediately.
+      flags — `0x1` or `0x5`, 0/408 mismatches) on a local copy whenever `WLD`
+      is skipped so `WLD`'s `0x02`/`0x08` building-lightmap bits don't bind
+      building lightmaps onto `WLS` terrain or stock sea/trees while driving.
+    - `ProxyRenderCacheFinalize` (`0x6BB960` -> `0xBB6DA0`) records
+      `g_cell_detail_drawn_at[player][cell]` for cached `GEIR` cells
+      (`(key & 0xFFFF) != 0xFFFF`, `col < 29`, `row < 64`, `player = key >> 31`)
+      only when at least one draw passes Driver.exe's visibility + LOD-mask
+      replay check (`0xBB72D0..0xBB72FA` before `DrawQueue_Push` `0xBB7301`);
+      uncached `GEIR` draws (`flag == 0`) stamp in `ProxyEmitDrawMetadata` only
+      when `sector[0x9B] != 0` and the instance's LOD mask is non-zero.
+    - `ProxyRenderCacheLookup` (`0x6BB535` -> `0xBB67C0`) evicts `GEGR` keys
+      (`(key & 0xFFFF) == 0xFFFF`) via `ShiftRenderCache_EvictEntry`
+      (`0xBB68B0`) before lookup while that viewport's player is driving on a
+      `worldlod` map so loaded/drawn cell changes take effect immediately.
   - In upper Shift (`level 4-5`), it skips `WLS`, draws all `WLD` submodels +
     stock sea/trees with the full baked `part.trailer`, and caches `GEGR`
-    normally (evicting once per mode/Shift generation change).
+    normally (evicting once per mode/player-Shift generation change using a
+    Murmur3 `fmix32` hash of the full 32-bit `key` mixed with `cache`).
   - Note on literal load/unload when entering/exiting a car: `dsf_DngcRegionLoader`
     (`Engine+0x20C`, `0x5A5DF0..0x5A61A0`) loads `san_francisco.dngc`'s `GEGR`
     chunk once during city startup (`ShiftTerrainManager_Initialize`). Because

@@ -60,6 +60,11 @@ def test_checks(tmp_path):
     assert "Redirect" in plugin.problem(tmp_path)
     (tmp_path / plugin.ASI).write_bytes(b"limits only " + plugin.FIXES[0])
     assert "too old" in plugin.problem(tmp_path)
+    # Previous release had [Limits] + [Files] Redirect but not WLD/WLS street-level filtering:
+    # must be flagged as too old so install upgrades it instead of drawing WLD + WLS together.
+    (tmp_path / plugin.ASI).write_bytes(b"pre-wls " + plugin.FIXES[0] + plugin.FIXES[1])
+    assert "too old" in plugin.problem(tmp_path)
+    assert plugin.needed(tmp_path)
 
 
 def test_a_plugin_in_scripts_counts(tmp_path):
@@ -102,6 +107,17 @@ def test_install_replaces_an_old_plugin_where_it_is_and_keeps_the_players_ini_an
     install.uninstall(game)
     assert (d / "scripts" / plugin.ASI).read_bytes() == b"old plugin"
     assert game.game_archive.read_bytes() == b"original"
+
+
+def test_install_upgrades_plugin_missing_street_level_filtering(game, bundled):
+    d = game.game_dir
+    old_asi = b"old plugin " + plugin.FIXES[0] + plugin.FIXES[1]
+    (d / plugin.ASI).write_bytes(old_asi)
+    (d / plugin.LOADER).write_bytes(RELEASE[plugin.LOADER])
+    assert plugin.needed(d)
+    install.install(game, bundled)
+    assert (d / plugin.ASI).read_bytes() == RELEASE[plugin.ASI]
+    assert (d / MAP_DIR / "plugin" / plugin.ASI).read_bytes() == old_asi
 
 
 def test_a_plugin_with_the_fixes_but_no_loader_gets_only_the_loader(game, bundled):

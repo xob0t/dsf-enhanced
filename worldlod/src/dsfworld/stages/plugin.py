@@ -25,9 +25,10 @@ from dsfworld import ui
 
 ASI, INI, LOADER = "dsf_enhanced.asi", "dsf_enhanced.ini", "winmm.dll"
 ASI_FOLDERS = ("", "scripts", "plugins")  # where Ultimate ASI Loader loads .asi files from
-# In every DSF Enhanced that has all three [Limits] fixes and [Files] Redirect: a setting only those
-# fixes know, and the folder of the redirect tables
-FIXES = (b"SubmodelTableExtraNodes", rb"dsf_enhanced\redirect" + b"\\")
+# In every DSF Enhanced that has all three [Limits] fixes, [Files] Redirect, and WLD/WLS Shift-level
+# filtering: a [Limits] key only those fixes know, the redirect-table folder, and the street-level
+# filtering setting/mode markers (older builds without WLD/WLS filtering draw both simultaneously).
+FIXES = (b"SubmodelTableExtraNodes", rb"dsf_enhanced\redirect" + b"\\", b"HideFarBakeWhereLoaded", b"BASE SHIFT")
 # [Limits] keys the build needs, and the value at or below which each is off
 LIMITS = {"ResourceArenaExtraNodes": 0, "PendingResourceReferences": 16384, "SubmodelTableExtraNodes": 0}
 ASI_LOADER = b"ultimate-asi-loader"  # in every Ultimate ASI Loader DLL (its build path)
@@ -67,7 +68,10 @@ def problem(game: Path) -> str | None:
     if find_asi(game) is None:
         return f"DSF Enhanced isn't installed ({ASI} not in {game})"
     if not has_fixes(game):
-        return "the installed DSF Enhanced is too old: it lacks the [Limits] fixes or [Files] Redirect"
+        return (
+            "the installed DSF Enhanced is too old: it lacks the [Limits] fixes, [Files] Redirect, or "
+            "worldlod street-level filtering"
+        )
     if not has_loader(game):
         return "there is no ASI loader to load DSF Enhanced"
     return limits_off(game)
@@ -113,7 +117,8 @@ def check_source(source: Path | None) -> None:
         )
     if not _has_fixes((source / ASI).read_bytes()):
         raise SystemExit(
-            f"The DSF Enhanced in {source} doesn't have the [Limits] fixes and [Files] Redirect the new map needs"
+            f"The DSF Enhanced in {source} doesn't have the [Limits] fixes, [Files] Redirect, and "
+            "worldlod street-level filtering the new map needs"
         )
 
 
