@@ -86,7 +86,7 @@ class World:
     def base_instances(self) -> list[gebi.Instance]:
         return gebi.parse(self.archive.nonr(self.archive.global_region(), "GEBI")).instances
 
-    def flatten(self, lib: modl.Library, instances, *, uv: bool = False) -> Mesh:
+    def flatten(self, lib: modl.Library, instances, *, uv: bool = False, skip_uid_high: int | None = None) -> Mesh:
         """Place every instance's finest LOD in world space (with UVs if asked)."""
         ps, ts, ms, uvs = [], [], [], []
         base = 0
@@ -97,6 +97,8 @@ class World:
                 continue
             lod = part.finest_lod()
             for su in lod.submodels if lod else []:
+                if skip_uid_high is not None and (su >> 32) == skip_uid_high:
+                    continue
                 sub = lib.submodels.get(su)
                 if sub is None:
                     continue

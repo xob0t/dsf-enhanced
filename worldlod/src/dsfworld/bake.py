@@ -440,6 +440,19 @@ def _samples(tri: np.ndarray, per_area: float, rng: np.random.Generator, cap: in
     return a + (tri[idx, 1] - a) * u[:, None] + (tri[idx, 2] - a) * v[:, None], idx
 
 
+def copy_stock(lib: modl.Library, stock: list[tuple[int, int]]) -> list[Group]:
+    """Unmodified copies of stock submodels (submodel UID, flag) in the target part's frame, kept under
+    WLS UIDs so DSF Enhanced can draw the stock low-poly terrain while driving and the WLD bake in upper Shift."""
+    out = []
+    for su, flag in stock:
+        sub = lib.submodels[su]
+        vb = lib.vbs[sub.vb]
+        used, tri = modl.submodel_indices(lib, sub)
+        rows = vb.rows()[used].copy()
+        out.append(Group(sub.material, flag, vb.stride, tuple(vb.elements), vb.decl, rows, tri))
+    return out
+
+
 def fill_from_stock(lib: modl.Library, stock: list[tuple[int, int]], baked: list[Group], drop: float) -> list[Group]:
     """The stock submodels' triangles that baked geometry leaves (mostly) uncovered, seen from above,
     moved down by drop metres. stock: (submodel UID, flag) in the target part's frame."""

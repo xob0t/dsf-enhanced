@@ -157,3 +157,28 @@ def test_the_halves_of_a_narrow_quad_are_not_duplicates():
     again = overlap.Triangles.of(np.concatenate([corners(p, t), corners(p + 0.005, t)]))
     later, earlier = overlap.repeats(again, np.zeros(4, np.uint64), walls.DUPLICATE)
     assert sorted(zip(later.tolist(), earlier.tolist(), strict=True)) == [(2, 0), (3, 1)]
+
+
+def test_tilted_and_straddling_faces_are_pushed_off_the_shell():
+    shells = walls.Shells.of(corners(*quad(0, 10, 0, 10, 0)), 0.3)
+    # tilted 10 degrees around Y, crossing z = 0 from -0.05 m to +0.30 m
+    theta = np.radians(10.0)
+    dx = 2.0 * np.cos(theta)
+    dz = 2.0 * np.sin(theta)
+    p = np.array([(2.0, 2.0, -0.05), (2.0 + dx, 2.0, -0.05 + dz), (2.0 + dx, 4.0, -0.05 + dz), (2.0, 4.0, -0.05)])
+    t = np.array([[0, 1, 2], [0, 2, 3]])
+    (move,) = walls.plan([walls.Piece(0, 1, p, t, walls=True)], shells, 0.3).moves
+    assert (p[:, 2] + move[:, 2]).min() >= 0.3 * walls.SLACK
+
+
+def test_recessed_face_dragged_onto_a_shell_is_cleared_on_retry():
+    # front face sits on the shell at z = 0; a second face of the same model sits 0.35 m behind it
+    # (just outside -offset), so the first +0.3 m push would drag it right onto z = -0.05 m
+    shells = walls.Shells.of(corners(*quad(0, 10, 0, 10, 0)), 0.3)
+    p1, t1 = quad(1, 3, 2, 4, 0.01)
+    p2, t2 = quad(5, 7, 2, 4, -0.35)
+    plan = walls.plan(
+        [walls.Piece(0, 1, p1, t1, walls=True), walls.Piece(0, 1, p2, t2, walls=True)], shells, 0.3
+    )
+    z2 = (p2[:, 2] + plan.moves[1][:, 2]).min()
+    assert z2 >= 0.3 * walls.SLACK - 0.1  # capped at 2 * offset = 0.6 m -> z2 = +0.25 m (off the shell)
