@@ -553,9 +553,12 @@ and a follow-up driving session (`2026-12-27`) exposed four distinct issues:
   generations so split-screen viewports operate independently without
   cross-viewport interference. All 8 hook call sites are validated before
   patching and installed atomically (with rollback on any failure).
-  - Stock maps incur zero `GEGR` cache evictions: `GEGR` eviction and `BASE
-    SHIFT` filtering are gated on `g_worldlod_map_detected` (set on the first
-    `WLD`/`WLS` submodel seen via `g_ModelBoundsTable` `0x113A1F8` or enqueue).
+  - Stock maps incur zero `GEGR` cache evictions in normal modes (`0`/`3`)
+    unless debug mode `1`/`2` (`BASE NONE`/`BASE SHELLS`, tracked via
+    `g_world_base_debug_used`, e.g. via `F9` / `WorldBaseKey`) was used:
+    `GEGR` eviction and `BASE SHIFT` filtering are gated on
+    `g_worldlod_map_detected` (set on the first `WLD`/`WLS` submodel seen via
+    `g_ModelBoundsTable` `0x113A1F8` or enqueue).
   - Older `worldlod` archives lacking `WLS` are handled per terrain part: while
     driving (`level < 4`), `WLD` is skipped only in `loaded && drawn` cells and
     kept in unloaded distant cells (avoiding terrain holes), with a one-time
@@ -578,8 +581,11 @@ and a follow-up driving session (`2026-12-27`) exposed four distinct issues:
       (`(key & 0xFFFF) != 0xFFFF`, `col < 29`, `row < 64`, `player = key >> 31`)
       only when at least one draw passes Driver.exe's visibility + LOD-mask
       replay check (`0xBB72D0..0xBB72FA` before `DrawQueue_Push` `0xBB7301`);
-      uncached `GEIR` draws (`flag == 0`) stamp in `ProxyEmitDrawMetadata` only
-      when `sector[0x9B] != 0` and the instance's LOD mask is non-zero.
+      uncached `GEIR` draws (`(flag & 0xFF) == 0`, normalizing `flag` to its
+      low byte to match `0x6BB1A8`) arm TLS post-enqueue tracking around the
+      real `ShiftSector_EmitDrawMetadata` call and stamp in
+      `ProxyEmitDrawMetadata` only if `ProxyEnqueueSubmodel` actually forwards
+      at least one submodel.
     - `ProxyRenderCacheLookup` (`0x6BB535` -> `0xBB67C0`) evicts `GEGR` keys
       (`(key & 0xFFFF) == 0xFFFF`) via `ShiftRenderCache_EvictEntry`
       (`0xBB68B0`) before lookup while that viewport's player is driving on a

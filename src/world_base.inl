@@ -16,11 +16,12 @@
 //      to poke through detailed hills/roads.)
 //    - In unloaded/non-drawn far cells, we skip WLD and draw WLS + stock sea/trees.
 //  - On uncovered cells of a worldlod map (5 water/island/bridge cells where bake.py added WLD
-//    buildings/trees without replacing ground, keeping the stock flag-0x1 terrain submodel under
-//    its original UID):
+//    buildings/trees without replacing ground, keeping the stock flag-0x1 terrain submodel in
+//    that same LOD under its original UID):
 //    - At street level, we skip WLD in both loaded and unloaded cells and keep the retained stock
 //      terrain + sea (GEIR has no ground in those cells either), with no legacy-archive warning.
-//  - On an older worldlod map (part has WLD, no WLS, and no retained stock flag-0x1 terrain):
+//  - On an older worldlod map (part has WLD, no WLS, and at least one WLD LOD lacks a same-LOD
+//    retained stock flag-0x1 terrain submodel):
 //    - In loaded+drawn cells, we skip WLD (stopping street-level overlap flicker against GEIR) and
 //      leave stock sea/trees; in unloaded far cells we keep WLD so distant terrain isn't missing,
 //      and log a one-time warning recommending rebuilding the map with the latest worldlod.
@@ -329,6 +330,7 @@ void WorldBaseInspectTerrainPart(
         if (lod_count == 0 || lod_count > 16 || lods == nullptr) {
             return;
         }
+        bool any_uncovered_wld_lod = false;
         for (std::uint32_t i = 0; i < lod_count; ++i) {
             const auto* lod = lods + i * 0x10;
             const std::uint32_t count_field = WorldBaseRead<std::uint32_t>(lod + 0x04);
@@ -342,22 +344,37 @@ void WorldBaseInspectTerrainPart(
             }
             const auto* flags = ((count_field & 0x80000000u) != 0)
                 ? WorldBaseRead<const std::uint32_t*>(lod + 0x0C) : nullptr;
+            bool lod_has_wld = false;
+            bool lod_has_wls = false;
+            bool lod_has_retained_stock = false;
             for (std::uint32_t j = 0; j < count; ++j) {
                 const std::uint32_t hi = WorldBaseSubmodelUidHigh(subs[j * 2], subs[j * 2 + 1]);
                 if (hi == kWorldLodUidHigh) {
-                    *has_wld = true;
+                    lod_has_wld = true;
                 } else if (hi == kWorldLodStockUidHigh) {
-                    *has_wls = true;
+                    lod_has_wls = true;
                 } else if (hi != 0 && flags != nullptr && flags[j] == 1u) {
                     // Stock low-poly terrain (VertColourLowPolyTerrrain) uniquely carries flag 0x1
                     // on GEGR terrain parts; all kept sea/tree/prop stock submodels carry flag 0x5.
-                    *has_retained_stock = true;
-                }
-                if (*has_wld && *has_wls) {
-                    return;
+                    // Checked per LOD because legacy maps can retain a stock flag-0x1 submodel in
+                    // another LOD while a WLD LOD contains no stock terrain at all.
+                    lod_has_retained_stock = true;
                 }
             }
+            if (lod_has_wld) {
+                *has_wld = true;
+            }
+            if (lod_has_wls) {
+                *has_wls = true;
+            }
+            if (lod_has_wld && !lod_has_wls && !lod_has_retained_stock) {
+                any_uncovered_wld_lod = true;
+            }
+            if (*has_wld && *has_wls) {
+                return;
+            }
         }
+        *has_retained_stock = *has_wld && !*has_wls && !any_uncovered_wld_lod;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
     }
 }
