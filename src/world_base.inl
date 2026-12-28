@@ -15,7 +15,12 @@
 //      to +322 m Y to wrap baked skyscrapers, drawing WLS in loaded cells causes low-poly terrain
 //      to poke through detailed hills/roads.)
 //    - In unloaded/non-drawn far cells, we skip WLD and draw WLS + stock sea/trees.
-//  - On an older worldlod map (part has WLD but no WLS):
+//  - On uncovered cells of a worldlod map (5 water/island/bridge cells where bake.py added WLD
+//    buildings/trees without replacing ground, keeping the stock flag-0x1 terrain submodel under
+//    its original UID):
+//    - At street level, we skip WLD in both loaded and unloaded cells and keep the retained stock
+//      terrain + sea (GEIR has no ground in those cells either), with no legacy-archive warning.
+//  - On an older worldlod map (part has WLD, no WLS, and no retained stock flag-0x1 terrain):
 //    - In loaded+drawn cells, we skip WLD (stopping street-level overlap flicker against GEIR) and
 //      leave stock sea/trees; in unloaded far cells we keep WLD so distant terrain isn't missing,
 //      and log a one-time warning recommending rebuilding the map with the latest worldlod.
@@ -24,14 +29,17 @@
 //    bits) on a local copy.
 // In upper Shift (Zap level 4-5) we skip WLS and draw all WLD submodels + stock sea/trees with
 // the full baked part.trailer. On a stock map neither prefix exists, so nothing is skipped and no
-// GEGR ShiftRenderCache entries are evicted.
+// GEGR ShiftRenderCache entries are evicted unless debug mode 1/2 filtering is used.
 //
 // Hooks in Driver.exe 1.04 (all validated before patching; all 8 sites patched atomically):
 //  - ShiftSector_EmitDrawMetadata (0x6BACB0, cdecl, 7 args; callers 0x6BB7DF, 0x6BB9DE): classifies
-//    base terrain parts (group 1), inspects each terrain part's MODL for WLD/WLS via
-//    g_ModelBoundsTable (0x113A1F8), and sets the thread-local submodel filter for the call. For
-//    uncached GEIR draws (flag == 0), stamps per-player g_cell_detail_drawn_at only when the
-//    instance is actually enabled (sector[0x9B] != 0 and LOD mask != 0).
+//    base terrain parts (group 1), inspects each terrain part's MODL for WLD/WLS/retained-stock
+//    terrain via g_ModelBoundsTable (0x113A1F8), normalizes the low byte of `flag` (matching
+//    0x6BB1A8), and sets the thread-local submodel filter for the call. For uncached GEIR draws
+//    ((flag & 0xFF) == 0), arms a TLS tracker around the real call and stamps per-player
+//    g_cell_detail_drawn_at only if ShiftDrawMetadata_Enqueue actually forwards at least one
+//    submodel (after Driver.exe's 0x5F LOD override at 0x6BAE15, the draw-eligibility callback at
+//    0x6BAF3F, and ShiftRenderClasses_Emit's LOD/flag filters).
 //  - ShiftSector_ResolveLightmapParamBlock (0x6BA750, cdecl, 10 args; caller 0x6BB1A0): restores
 //    the stock non-WLD part.trailer (+0x5C) while WLD is skipped so WLS and stock sea/trees don't
 //    bind WLD's building lightmap bits.
@@ -119,6 +127,7 @@ DWORD g_world_base_shown_at = 0;
 volatile bool g_world_base_showing = false;
 
 volatile LONG g_worldlod_map_detected = 0;
+volatile LONG g_world_base_debug_used = 0;
 volatile LONG g_world_base_legacy_warned = 0;
 volatile LONG g_world_base_upper_shift[kWorldBasePlayers] = {};
 volatile LONG g_world_base_last_level[kWorldBasePlayers] = {-1, -1};
@@ -148,6 +157,8 @@ enum WorldBaseSubmodelFilter
 
 thread_local int g_world_base_filter = kFilterNone;
 thread_local std::uint32_t* g_world_base_mask_cursor = nullptr;
+thread_local bool g_world_base_track_uncached_geir = false;
+thread_local bool g_world_base_uncached_geir_enqueued = false;
 
 struct WorldBaseCacheSlot
 {
@@ -303,10 +314,12 @@ std::uint32_t WorldBaseSubmodelUidHigh(std::uint32_t sub_lo, std::uint32_t sub_h
     }
 }
 
-void WorldBaseInspectTerrainPart(const std::uint8_t* model, bool* has_wld, bool* has_wls)
+void WorldBaseInspectTerrainPart(
+    const std::uint8_t* model, bool* has_wld, bool* has_wls, bool* has_retained_stock)
 {
     *has_wld = false;
     *has_wls = false;
+    *has_retained_stock = false;
     if (model == nullptr) {
         return;
     }
@@ -318,7 +331,8 @@ void WorldBaseInspectTerrainPart(const std::uint8_t* model, bool* has_wld, bool*
         }
         for (std::uint32_t i = 0; i < lod_count; ++i) {
             const auto* lod = lods + i * 0x10;
-            const std::uint32_t count = WorldBaseRead<std::uint32_t>(lod + 0x04) & 0x7FFFFFFFu;
+            const std::uint32_t count_field = WorldBaseRead<std::uint32_t>(lod + 0x04);
+            const std::uint32_t count = count_field & 0x7FFFFFFFu;
             if (count == 0 || count > 4096) {
                 continue;
             }
@@ -326,12 +340,18 @@ void WorldBaseInspectTerrainPart(const std::uint8_t* model, bool* has_wld, bool*
             if (subs == nullptr) {
                 continue;
             }
+            const auto* flags = ((count_field & 0x80000000u) != 0)
+                ? WorldBaseRead<const std::uint32_t*>(lod + 0x0C) : nullptr;
             for (std::uint32_t j = 0; j < count; ++j) {
                 const std::uint32_t hi = WorldBaseSubmodelUidHigh(subs[j * 2], subs[j * 2 + 1]);
                 if (hi == kWorldLodUidHigh) {
                     *has_wld = true;
                 } else if (hi == kWorldLodStockUidHigh) {
                     *has_wls = true;
+                } else if (hi != 0 && flags != nullptr && flags[j] == 1u) {
+                    // Stock low-poly terrain (VertColourLowPolyTerrrain) uniquely carries flag 0x1
+                    // on GEGR terrain parts; all kept sea/tree/prop stock submodels carry flag 0x5.
+                    *has_retained_stock = true;
                 }
                 if (*has_wld && *has_wls) {
                     return;
@@ -498,23 +518,29 @@ std::uint32_t __fastcall ProxyRenderCacheLookup(void* cache, void*, std::uint32_
     }
     const int mode = g_world_base_mode;
     const bool map_detected = InterlockedCompareExchange(&g_worldlod_map_detected, 0, 0) != 0;
-    // On a stock map in normal modes (0/3), never evict any GEGR cache entries.
-    if (!map_detected && (mode == 0 || mode == 3)) {
-        return g_render_cache_lookup(cache, key, mask_out);
+    if (!map_detected) {
+        if (mode == 1 || mode == 2) {
+            InterlockedExchange(&g_world_base_debug_used, 1);
+        } else if (InterlockedCompareExchange(&g_world_base_debug_used, 0, 0) == 0) {
+            // Untouched stock-map play in normal modes (0/3): never evict any GEGR cache entries.
+            return g_render_cache_lookup(cache, key, mask_out);
+        }
     }
     if (g_render_cache_invalidate != nullptr && g_world_base_cache_lock_ready) {
         const int player_idx = static_cast<int>((key >> 31) & 1u);
-        const bool upper = WorldBaseUpdatePlayerShiftState(player_idx);
-        if (map_detected && mode == 3 && !upper) {
-            // While this viewport's player is driving in BASE SHIFT on a worldlod map, loaded+drawn
-            // cell residency changes as the player moves, so evict GEGR nodes before lookup to
-            // prevent stale WLS/WLD draws in newly loaded cells.
-            g_render_cache_invalidate(cache, key);
-            InterlockedIncrement(&g_world_base_cache_invalidations);
-            return g_render_cache_lookup(cache, key, mask_out);
+        if (map_detected) {
+            const bool upper = WorldBaseUpdatePlayerShiftState(player_idx);
+            if (mode == 3 && !upper) {
+                // While this viewport's player is driving in BASE SHIFT on a worldlod map, loaded+drawn
+                // cell residency changes as the player moves, so evict GEGR nodes before lookup to
+                // prevent stale WLS/WLD draws in newly loaded cells.
+                g_render_cache_invalidate(cache, key);
+                InterlockedIncrement(&g_world_base_cache_invalidations);
+                return g_render_cache_lookup(cache, key, mask_out);
+            }
         }
         const LONG gen = InterlockedCompareExchange(&g_world_base_cache_gen, 0, 0)
-            + InterlockedCompareExchange(&g_world_base_player_gen[player_idx], 0, 0);
+            + (map_detected ? InterlockedCompareExchange(&g_world_base_player_gen[player_idx], 0, 0) : 0);
         const size_t base = WorldBaseHashCacheKey(cache, key) & (kWorldBaseCacheSlots - 1);
         bool stale = true;
         EnterCriticalSection(&g_world_base_cache_lock);
@@ -588,31 +614,33 @@ void __cdecl ProxyEnqueueSubmodel(
             }
         }
     }
+    if (g_world_base_track_uncached_geir) {
+        g_world_base_uncached_geir_enqueued = true;
+    }
     g_enqueue_submodel(
         sub_lo, sub_hi, param_3, param_4, param_5, param_6, param_7, param_8, param_9, param_10, param_11, param_12);
 }
 
 int WorldBaseClassify(
-    int first, int index, const std::uint8_t* sector, const std::uint8_t* context, std::uint32_t flag,
-    int player_idx, bool need_residency, const std::uint8_t** out_model)
+    int first, int index, const std::uint8_t* sector, const std::uint8_t* context, bool cached,
+    int player_idx, bool need_residency, const std::uint8_t** out_model, int* out_geir_cell)
 {
     *out_model = nullptr;
+    *out_geir_cell = -1;
     __try {
         const auto* descriptor = WorldBaseRead<const std::uint8_t*>(sector + 0x94);
         const auto* owner = WorldBaseRead<const std::uint8_t*>(descriptor + 0x1C);
         if (descriptor[0x10] == 0) {
-            // For cached GEIR draws (flag != 0), ShiftSector_BuildRecordResources invokes
-            // EmitDrawMetadata even for culled instances; ProxyRenderCacheFinalize stamps after
-            // visibility/LOD mask acceptance. For uncached draws (flag == 0), ShiftSector_BuildRecordResources
-            // already verified visibility, and EmitDrawMetadata draws iff sector[0x9B] != 0 and
-            // lod_mask (sector + 0xA4 + first*4) != 0.
-            if (need_residency && flag == 0 && sector[0x9B] != 0
-                && WorldBaseRead<std::uint32_t>(sector + 0xA4 + first * 4) != 0) {
+            // For cached GEIR draws (cached == true), ProxyRenderCacheFinalize stamps after
+            // visibility/LOD mask acceptance. For uncached GEIR draws (cached == false), return
+            // the cell index so ProxyEmitDrawMetadata can stamp after the real call iff
+            // ProxyEnqueueSubmodel actually forwards at least one submodel.
+            if (need_residency && !cached) {
                 const auto* gebi = WorldBaseRead<const std::uint8_t*>(owner + 8);
                 const auto column = WorldBaseRead<std::uint16_t>(gebi + 0x08);
                 const auto row = WorldBaseRead<std::uint16_t>(gebi + 0x0A);
                 if (column < 29 && row * 29 + column < kWorldBaseCells) {
-                    g_cell_detail_drawn_at[player_idx][row * 29 + column] = GetTickCount();
+                    *out_geir_cell = static_cast<int>(row) * 29 + static_cast<int>(column);
                 }
             }
             return kWorldBaseRegion;
@@ -666,11 +694,16 @@ int WorldBaseMode()
 void __cdecl ProxyEmitDrawMetadata(int first, int index, int* list, int* technique, std::uint8_t* sector,
     std::uint8_t* context, std::uint32_t flag)
 {
+    // Driver.exe initializes only the low byte of [esp+0x44] at 0x6BB67E/0x6BB762 before pushing
+    // the full dword at 0x6BB7C9, and ShiftSector_EmitDrawMetadata tests only the low byte at 0x6BB1A8.
+    const bool cached = (flag & 0xFFu) != 0;
     const int mode = WorldBaseMode();
     const bool need_residency = (mode == 3) || (g_world_base_vk != 0);
     const int player_idx = WorldBaseSectorPlayerIndex(sector);
     const std::uint8_t* model = nullptr;
-    const int kind = WorldBaseClassify(first, index, sector, context, flag, player_idx, need_residency, &model);
+    int geir_cell = -1;
+    const int kind = WorldBaseClassify(
+        first, index, sector, context, cached, player_idx, need_residency, &model, &geir_cell);
     if (g_world_base_vk != 0) {
         InterlockedIncrement(&g_world_base_counts[kind & 31]);
     }
@@ -680,8 +713,9 @@ void __cdecl ProxyEmitDrawMetadata(int first, int index, int* list, int* techniq
 
     bool has_wld = false;
     bool has_wls = false;
+    bool has_retained_stock = false;
     if (base_kind == kWorldBaseTerrain && model != nullptr) {
-        WorldBaseInspectTerrainPart(model, &has_wld, &has_wls);
+        WorldBaseInspectTerrainPart(model, &has_wld, &has_wls, &has_retained_stock);
         if (has_wld || has_wls) {
             WorldBaseMarkMapDetected();
         }
@@ -708,6 +742,11 @@ void __cdecl ProxyEmitDrawMetadata(int first, int index, int* list, int* techniq
                 const bool cell_covered = (kind & (kWorldBaseLoaded | kWorldBaseDrawn)) == (kWorldBaseLoaded | kWorldBaseDrawn);
                 if (has_wls) {
                     filter = cell_covered ? kFilterSkipWldAndWls : kFilterSkipWld;
+                } else if (has_retained_stock) {
+                    // Uncovered worldlod cell (baked buildings/trees with retained stock terrain
+                    // under its original UID): skip WLD everywhere while driving and keep the
+                    // retained stock terrain + sea, without emitting a legacy-archive warning.
+                    filter = kFilterSkipWld;
                 } else {
                     WorldBaseWarnLegacyMapOnce();
                     filter = cell_covered ? kFilterSkipWld : kFilterNone;
@@ -722,11 +761,25 @@ void __cdecl ProxyEmitDrawMetadata(int first, int index, int* list, int* techniq
         InterlockedIncrement(&g_world_base_skipped_parts);
         return;
     }
+    if (base_kind == kWorldBaseRegion && !cached && geir_cell >= 0 && g_enqueue_hook_active) {
+        const bool prev_track = g_world_base_track_uncached_geir;
+        const bool prev_enqueued = g_world_base_uncached_geir_enqueued;
+        g_world_base_track_uncached_geir = true;
+        g_world_base_uncached_geir_enqueued = false;
+        g_emit_draw_metadata(first, index, list, technique, sector, context, flag);
+        const bool enqueued = g_world_base_uncached_geir_enqueued;
+        g_world_base_track_uncached_geir = prev_track;
+        g_world_base_uncached_geir_enqueued = prev_enqueued;
+        if (enqueued) {
+            g_cell_detail_drawn_at[player_idx][geir_cell] = GetTickCount();
+        }
+        return;
+    }
     if (filter != kFilterNone && g_enqueue_hook_active) {
         const int prev_filter = g_world_base_filter;
         std::uint32_t* const prev_cursor = g_world_base_mask_cursor;
         g_world_base_filter = filter;
-        g_world_base_mask_cursor = flag != 0 ? WorldBaseMaskCursor(sector) : nullptr;
+        g_world_base_mask_cursor = cached ? WorldBaseMaskCursor(sector) : nullptr;
         g_emit_draw_metadata(first, index, list, technique, sector, context, flag);
         g_world_base_filter = prev_filter;
         g_world_base_mask_cursor = prev_cursor;
@@ -749,6 +802,11 @@ void LoadWorldBaseConfig(const char* ini_path)
         g_world_base_mode = g_hide_far_bake_where_loaded ? 3 : 0;
     } else {
         g_world_base_mode = ClampInt(raw_mode, 0, kWorldBaseModes - 1);
+        if (g_world_base_mode == 0 && g_hide_far_bake_where_loaded) {
+            Log("WorldBase: [Debug] WorldBaseMode=0 overrides [Quality] HideFarBakeWhereLoaded=1 (staying in "
+                "BASE ALL); remove WorldBaseMode or set WorldBaseMode=-1 in dsf_enhanced.ini to enable "
+                "street-level worldlod filtering");
+        }
     }
 }
 

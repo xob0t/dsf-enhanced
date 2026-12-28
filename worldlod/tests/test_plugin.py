@@ -120,6 +120,43 @@ def test_install_upgrades_plugin_missing_street_level_filtering(game, bundled):
     assert (d / MAP_DIR / "plugin" / plugin.ASI).read_bytes() == old_asi
 
 
+def test_world_base_mode_zero_warns_without_overwriting_ini(game, bundled, monkeypatch):
+    d = game.game_dir
+    old_asi = b"old plugin " + plugin.FIXES[0] + plugin.FIXES[1]
+    ini_text = "[General]\nLog=1\n[Debug]\nWorldBaseMode=0 ; previous default\n"
+    (d / "scripts").mkdir()
+    (d / "scripts" / plugin.ASI).write_bytes(old_asi)
+    (d / "scripts" / plugin.INI).write_text(ini_text)
+    (d / plugin.LOADER).write_bytes(RELEASE[plugin.LOADER])
+
+    # Warning is non-blocking (problem() stays None once plugin has fixes) and detects WorldBaseMode=0.
+    assert "WorldBaseMode=0" in plugin.world_base_mode_warning(d)
+    assert "scripts/dsf_enhanced.ini" in plugin.world_base_mode_warning(d)
+
+    notes: list[str] = []
+    monkeypatch.setattr(plugin.ui, "note", notes.append)
+    monkeypatch.setattr(install.ui, "note", notes.append)
+
+    # Upgrading from an older plugin emits the warning once and keeps the user's INI untouched.
+    install.install(game, bundled)
+    assert (d / "scripts" / plugin.INI).read_text() == ini_text
+    assert plugin.problem(d) is None
+    assert sum("WorldBaseMode=0" in n for n in notes) == 1
+
+    # Re-installing when the plugin is already up to date also warns once.
+    notes.clear()
+    game.packed_archive.parent.mkdir(parents=True, exist_ok=True)
+    game.packed_archive.write_bytes(b"build")
+    install.install(game, bundled)
+    assert sum("WorldBaseMode=0" in n for n in notes) == 1
+
+    # No warning when WorldBaseMode=-1 or when HideFarBakeWhereLoaded=0 is explicitly set.
+    (d / "scripts" / plugin.INI).write_text("[Debug]\nWorldBaseMode=-1\n")
+    assert plugin.world_base_mode_warning(d) is None
+    (d / "scripts" / plugin.INI).write_text("[Quality]\nHideFarBakeWhereLoaded=0\n[Debug]\nWorldBaseMode=0\n")
+    assert plugin.world_base_mode_warning(d) is None
+
+
 def test_a_plugin_with_the_fixes_but_no_loader_gets_only_the_loader(game, bundled):
     d = game.game_dir
     (d / plugin.ASI).write_bytes(b"mine " + FIXED)

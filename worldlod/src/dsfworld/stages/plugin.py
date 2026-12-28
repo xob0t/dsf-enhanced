@@ -82,13 +82,18 @@ def _int(section, key: str) -> int | None:
     return int(value) if value is not None and value.strip().lstrip("-").isdigit() else None
 
 
-def limits_off(game: Path) -> str | None:
-    """Which of the needed [Limits] (or [Files] Redirect) the game's dsf_enhanced.ini turns off, or None."""
+def _read_ini(game: Path) -> tuple[Path, configparser.ConfigParser]:
     asi = find_asi(game)
     path = (asi.parent if asi else game) / INI
     ini = configparser.ConfigParser(inline_comment_prefixes=(";",), strict=False)
     if path.exists():
         ini.read_string(path.read_text(encoding="utf-8", errors="replace"))
+    return path, ini
+
+
+def limits_off(game: Path) -> str | None:
+    """Which of the needed [Limits] (or [Files] Redirect) the game's dsf_enhanced.ini turns off, or None."""
+    _, ini = _read_ini(game)
     limits = ini["Limits"] if ini.has_section("Limits") else None
     for key, off in LIMITS.items():
         value = _int(limits, key)
@@ -100,6 +105,25 @@ def limits_off(game: Path) -> str | None:
     if _int(ini["Files"] if ini.has_section("Files") else None, "Redirect") == 0:
         return f"{INI} turns off [Files] Redirect, which gives the game the new map: remove that line or set it to 1"
     return None
+
+
+def world_base_mode_warning(game: Path) -> str | None:
+    """Warn if an existing dsf_enhanced.ini pins [Debug] WorldBaseMode=0 (the previous default), which
+    overrides [Quality] HideFarBakeWhereLoaded=1 and leaves street-level worldlod filtering off."""
+    path, ini = _read_ini(game)
+    if not path.exists():
+        return None
+    debug = ini["Debug"] if ini.has_section("Debug") else None
+    if _int(debug, "WorldBaseMode") != 0:
+        return None
+    quality = ini["Quality"] if ini.has_section("Quality") else None
+    if _int(quality, "HideFarBakeWhereLoaded") == 0:
+        return None
+    rel = path.relative_to(game).as_posix()
+    return (
+        f"{rel} sets [Debug] WorldBaseMode=0, which forces BASE ALL and disables street-level worldlod "
+        "filtering while driving: remove that line or set WorldBaseMode=-1 to enable the flicker fix"
+    )
 
 
 def forza_too_old(game: Path) -> Path | None:
@@ -147,6 +171,9 @@ def install(game: Path, backup_dir: Path, manifest: dict, source: Path) -> None:
         target.write_bytes(data)
         record["placed"][rel] = hashlib.sha256(data).hexdigest()
     ui.done("Installed DSF Enhanced", ", ".join(record["placed"]))
+    warn = world_base_mode_warning(game)
+    if warn:
+        ui.note(warn)
 
 
 def _other_asi(game: Path) -> list[Path]:
