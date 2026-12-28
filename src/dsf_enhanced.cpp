@@ -50,9 +50,9 @@ bool g_traffic_diagnostics = false;
 float g_interesting_vehicle_min_distance_scale = 1.0f;
 float g_interesting_vehicle_max_distance_scale = 1.0f;
 int g_interesting_vehicle_slot_count = 0;
-bool g_preload_all_traffic_vehicle_pools = false;
+int g_retired_preload_all_traffic_vehicle_pools = 0;
 float g_traffic_candidate_window_scale = 1.0f;
-float g_traffic_spawn_interval_scale = 1.0f;
+float g_retired_traffic_spawn_interval_scale = 1.0f;
 bool g_skip_legal_screen = true;
 bool g_suppress_ubisoft_server_lost_prompt = true;
 bool g_updown_switches_maker = true;
@@ -262,11 +262,10 @@ constexpr DWORD kLodDirtyFlagRva = 0x00D8D6E0;
 constexpr DWORD kEngineSetLodThresholdRva = 0x002A4F40;
 constexpr DWORD kEngineGetLodThresholdRva = 0x002A4F70;
 constexpr DWORD kImposterApplyDistanceRva = 0x002B3560;
-constexpr DWORD kTrafficSettingsTableRva = 0x00BE7AC0;
-constexpr DWORD kTrafficApplySettingsVehiclePoolRva = 0x0024E2D0;
 constexpr DWORD kInterestingVehicleSetMinDistanceRva = 0x003EB3A0;
 constexpr DWORD kInterestingVehicleSetMaxDistanceRva = 0x003EB3C0;
 constexpr DWORD kInterestingVehicleSetSlotCountRva = 0x003EB3E0;
+// Read by CivilianTrafficManager_InsertVehicleIntoSlot (0x00770220).
 constexpr DWORD kTrafficCandidateLateralWindowRva = 0x00B2A278;
 constexpr DWORD kTrafficCandidateForwardWindowRva = 0x00B2A27C;
 constexpr DWORD kOriginalAspect16x9Bits = 0x3FE38E39;
@@ -274,14 +273,14 @@ constexpr DWORD kOriginalFovScalarBits = fovsites::kDegreesToRadiansBits;
 constexpr float kTrafficCandidateOriginalLateralWindow = 20.0f;
 constexpr float kTrafficCandidateOriginalForwardWindow = 6.0f;
 
-// Traffic road radius (research: draw-distance.md, plan A). 0x772800 builds the wanted road set
-// with 0x7723A0(list, position, radius); the radius comes from these two movss loads.
-constexpr DWORD kTrafficRadiusLoadRva = 0x00372A00;       // movss xmm0,[0xDE2344] 350 m (single player)
-constexpr DWORD kTrafficRadiusSplitLoadRva = 0x003729F6;  // movss xmm0,[0xDE2454] 256 m ([[engine+0x754]] != 0)
-constexpr DWORD kTrafficRadiusConstantRva = 0x009E2344;   // shared constants: never written
-constexpr DWORD kTrafficRadiusSplitConstantRva = 0x009E2454;
+// Traffic road radius (plan A). 0x772800 builds the wanted road set with 0x7723A0(list, position,
+// radius); the radius comes from these two movss loads.
+constexpr DWORD kTrafficRadiusLoadRva = 0x00372A00;          // movss xmm0,[0xDE2344] 350 m (normal gameplay)
+constexpr DWORD kTrafficRadiusCutsceneLoadRva = 0x003729F6;  // movss xmm0,[0xDE2454] 256 m ([[engine+0x754]] != 0, CutsceneDirector::active_scene)
+constexpr DWORD kTrafficRadiusConstantRva = 0x009E2344;      // shared constants: never written
+constexpr DWORD kTrafficRadiusCutsceneConstantRva = 0x009E2454;
 constexpr float kTrafficStockRadius = 350.0f;
-constexpr float kTrafficStockSplitRadius = 256.0f;
+constexpr float kTrafficStockCutsceneRadius = 256.0f;
 // 500 m: above it the traffic pools overflow at stock density. At 700 m the vehicle store
 // (500 cars, 0x77AA50) stayed full and the lane-carrier pool at manager+0x503648 (12,000 nodes of
 // 0x24 bytes, bump-allocated by 0x77BD30 with no bound check) ran into the vehicle store behind
@@ -325,7 +324,6 @@ using EngineGetLodThresholdFn = float (__thiscall*)(void*, int, int);
 using ImposterApplyDistanceFn = void (__thiscall*)(void*, float, float);
 using InterestingVehicleSetDistanceFn = void (__thiscall*)(void*, float);
 using InterestingVehicleSetSlotCountFn = void (__thiscall*)(void*, int);
-using TrafficApplySettingsVehiclePoolFn = bool (__thiscall*)(void*, void*);
 using BinkOpenFn = void* (WINAPI*)(const char*, UINT);
 using BinkCloseFn = void (WINAPI*)(void*);
 
@@ -347,9 +345,6 @@ volatile LONG g_imposter_log_count = 0;
 void* g_imposter_last_manager = nullptr;
 bool g_imposter_distance_patch_applied = false;
 volatile LONG g_traffic_runtime_log_count = 0;
-void* g_traffic_last_pool_manager = nullptr;
-bool g_traffic_vehicle_pools_preloaded = false;
-void* g_traffic_last_runtime_manager = nullptr;
 volatile LONG g_interesting_vehicle_log_count = 0;
 void* g_traffic_last_interesting_manager = nullptr;
 bool g_interesting_vehicle_patch_applied = false;
@@ -594,11 +589,11 @@ void LoadConfig()
         std::max(0.25f, std::min(g_interesting_vehicle_max_distance_scale, 16.0f));
     g_interesting_vehicle_slot_count =
         ClampInt(GetPrivateProfileIntA("Quality", "InterestingVehicleSlotCount", 0, ini_path), 0, 10);
-    g_preload_all_traffic_vehicle_pools = GetPrivateProfileIntA("Quality", "PreloadAllTrafficVehiclePools", 0, ini_path) != 0;
+    g_retired_preload_all_traffic_vehicle_pools =
+        GetPrivateProfileIntA("Quality", "PreloadAllTrafficVehiclePools", 0, ini_path);
     g_traffic_candidate_window_scale = ReadProfileFloat("Quality", "TrafficCandidateWindowScale", 1.0f, ini_path);
     g_traffic_candidate_window_scale = std::max(1.0f, std::min(g_traffic_candidate_window_scale, 16.0f));
-    g_traffic_spawn_interval_scale = ReadProfileFloat("Quality", "TrafficSpawnIntervalScale", 1.0f, ini_path);
-    g_traffic_spawn_interval_scale = std::max(0.05f, std::min(g_traffic_spawn_interval_scale, 1.0f));
+    g_retired_traffic_spawn_interval_scale = ReadProfileFloat("Quality", "TrafficSpawnIntervalScale", 1.0f, ini_path);
     g_skip_legal_screen = GetPrivateProfileIntA("Startup", "SkipLegalScreen", 1, ini_path) != 0;
     g_suppress_ubisoft_server_lost_prompt = GetPrivateProfileIntA("Startup", "SuppressUbisoftServerLostPrompt", 1, ini_path) != 0;
     g_updown_switches_maker = GetPrivateProfileIntA("Garage", "UpDownSwitchesMaker", 1, ini_path) != 0;
@@ -873,233 +868,51 @@ void ApplyInterestingVehiclePatch(const ModuleRange& range, const char* source)
     g_interesting_vehicle_patch_applied = min_ok && max_ok && slots_ok;
 }
 
-bool TryApplyTrafficSettingsVehiclePool(TrafficApplySettingsVehiclePoolFn apply_pool, void* manager, void* settings_record)
-{
-    if (apply_pool == nullptr || manager == nullptr || settings_record == nullptr) {
-        return false;
-    }
-
-    __try {
-        return apply_pool(manager, settings_record);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-
-void ApplyTrafficVehiclePoolPreload(const ModuleRange& range, const char* source)
-{
-    if (!g_preload_all_traffic_vehicle_pools) {
-        return;
-    }
-
-    if (!IsRvaInRange(range, kTrafficSettingsTableRva, sizeof(void*)) ||
-        !IsRvaInRange(range, kTrafficApplySettingsVehiclePoolRva, 1)) {
-        return;
-    }
-
-    std::uint8_t* engine = nullptr;
-    if (!ResolveEngineInstance(range, &engine) || engine == nullptr || !IsReadableMemory(engine + 0x758, sizeof(void*))) {
-        return;
-    }
-
-    auto* manager = *reinterpret_cast<std::uint8_t**>(engine + 0x758);
-    if (manager == nullptr || !IsReadableMemory(manager, sizeof(DWORD))) {
-        return;
-    }
-
-    if (manager != g_traffic_last_pool_manager) {
-        g_traffic_last_pool_manager = manager;
-        g_traffic_vehicle_pools_preloaded = false;
-        Log("TrafficPools: manager=0x%p from %s", manager, source != nullptr ? source : "Loop");
-    }
-
-    if (g_traffic_vehicle_pools_preloaded) {
-        return;
-    }
-
-    auto** table_slot = reinterpret_cast<std::uint8_t**>(range.base + kTrafficSettingsTableRva);
-    if (!IsReadableMemory(table_slot, sizeof(*table_slot))) {
-        return;
-    }
-
-    auto* table = *table_slot;
-    if (table == nullptr || !IsReadableMemory(table, 8)) {
-        return;
-    }
-
-    const int raw_count = *reinterpret_cast<int*>(table);
-    auto* records = *reinterpret_cast<std::uint8_t**>(table + 4);
-    const int count = ClampInt(raw_count, 0, 256);
-    if (records == nullptr || count == 0 || !IsReadableMemory(records, sizeof(DWORD))) {
-        return;
-    }
-
-    auto apply_pool = reinterpret_cast<TrafficApplySettingsVehiclePoolFn>(range.base + kTrafficApplySettingsVehiclePoolRva);
-    int applied = 0;
-    int failed = 0;
-    for (int index = 0; index < count; ++index) {
-        auto* record = records + index * 0x34;
-        if (!IsReadableMemory(record, 0x34)) {
-            ++failed;
-            continue;
-        }
-
-        if (TryApplyTrafficSettingsVehiclePool(apply_pool, manager, record)) {
-            ++applied;
-        } else {
-            ++failed;
-        }
-    }
-
-    Log(
-        "TrafficPools: table=0x%p records=0x%p count=%d applied=%d failed=%d",
-        table,
-        records,
-        count,
-        applied,
-        failed
-    );
-    g_traffic_vehicle_pools_preloaded = true;
-}
-
 void ApplyTrafficRuntimePatches(const ModuleRange& range, const char* source)
 {
-    const bool patch_candidate_window = g_traffic_candidate_window_scale > 1.001f;
-    const bool patch_spawn_interval = g_traffic_spawn_interval_scale < 0.999f;
-    if (!patch_candidate_window && !patch_spawn_interval) {
+    if (g_traffic_candidate_window_scale <= 1.001f) {
         return;
     }
 
-    if (patch_candidate_window &&
-        IsRvaInRange(range, kTrafficCandidateLateralWindowRva, sizeof(float)) &&
-        IsRvaInRange(range, kTrafficCandidateForwardWindowRva, sizeof(float))) {
-        auto* lateral_window = reinterpret_cast<float*>(range.base + kTrafficCandidateLateralWindowRva);
-        auto* forward_window = reinterpret_cast<float*>(range.base + kTrafficCandidateForwardWindowRva);
-        if (IsReadableMemory(lateral_window, sizeof(float)) &&
-            IsReadableMemory(forward_window, sizeof(float))) {
-            const float original_lateral = *lateral_window;
-            const float original_forward = *forward_window;
-            const float target_lateral = kTrafficCandidateOriginalLateralWindow * g_traffic_candidate_window_scale;
-            const float target_forward = kTrafficCandidateOriginalForwardWindow * g_traffic_candidate_window_scale;
-            if (std::fabs(original_lateral - target_lateral) > 0.001f) {
-                WriteMemory(lateral_window, &target_lateral, sizeof(target_lateral));
-            }
-            if (std::fabs(original_forward - target_forward) > 0.001f) {
-                WriteMemory(forward_window, &target_forward, sizeof(target_forward));
-            }
+    if (!IsRvaInRange(range, kTrafficCandidateLateralWindowRva, sizeof(float)) ||
+        !IsRvaInRange(range, kTrafficCandidateForwardWindowRva, sizeof(float))) {
+        return;
+    }
 
-            const LONG log_count = InterlockedIncrement(&g_traffic_runtime_log_count);
-            if (log_count <= 8) {
-                Log(
-                    "TrafficRuntime: candidateWindow source=%s scale=%.3f lateral %.3f -> %.3f forward %.3f -> %.3f",
-                    source != nullptr ? source : "Loop",
-                    static_cast<double>(g_traffic_candidate_window_scale),
-                    static_cast<double>(original_lateral),
-                    static_cast<double>(*lateral_window),
-                    static_cast<double>(original_forward),
-                    static_cast<double>(*forward_window)
-                );
-            }
+    auto* lateral_window = reinterpret_cast<float*>(range.base + kTrafficCandidateLateralWindowRva);
+    auto* forward_window = reinterpret_cast<float*>(range.base + kTrafficCandidateForwardWindowRva);
+    if (!IsReadableMemory(lateral_window, sizeof(float)) ||
+        !IsReadableMemory(forward_window, sizeof(float))) {
+        return;
+    }
+
+    const float original_lateral = *lateral_window;
+    const float original_forward = *forward_window;
+    const float target_lateral = kTrafficCandidateOriginalLateralWindow * g_traffic_candidate_window_scale;
+    const float target_forward = kTrafficCandidateOriginalForwardWindow * g_traffic_candidate_window_scale;
+    bool changed = false;
+    if (std::fabs(original_lateral - target_lateral) > 0.001f) {
+        if (WriteMemory(lateral_window, &target_lateral, sizeof(target_lateral))) {
+            changed = true;
+        }
+    }
+    if (std::fabs(original_forward - target_forward) > 0.001f) {
+        if (WriteMemory(forward_window, &target_forward, sizeof(target_forward))) {
+            changed = true;
         }
     }
 
-    std::uint8_t* engine = nullptr;
-    if (!ResolveEngineInstance(range, &engine) || engine == nullptr || !IsReadableMemory(engine + 0x758, sizeof(void*))) {
-        return;
-    }
-
-    auto* manager = *reinterpret_cast<std::uint8_t**>(engine + 0x758);
-    if (manager == nullptr || !IsReadableMemory(manager + 0x5ca854, sizeof(DWORD))) {
-        return;
-    }
-
-    if (manager != g_traffic_last_runtime_manager) {
-        g_traffic_last_runtime_manager = manager;
-        g_traffic_runtime_log_count = 0;
-        Log("TrafficRuntime: manager=0x%p from %s", manager, source != nullptr ? source : "Loop");
-    }
-
-    float next_spawn_time = 0.0f;
-    float last_update_time = 0.0f;
-    std::uint8_t traffic_enabled = 0;
-    std::uint8_t spawn_pending = 0;
-    std::uint8_t spawn_scan_active = 0;
-    std::uint8_t force_refresh = 0;
-    DWORD active_road_count = 0;
-    DWORD active_road_phase = 0;
-    DWORD active_lane_phase = 0;
-    DWORD pending_vehicle_count = 0;
-
-    const bool can_read_runtime =
-        IsReadableMemory(manager + 0x501818, sizeof(DWORD)) &&
-        IsReadableMemory(manager + 0x50181c, sizeof(DWORD)) &&
-        IsReadableMemory(manager + 0x501820, sizeof(DWORD)) &&
-        IsReadableMemory(manager + 0x503640, sizeof(float)) &&
-        IsReadableMemory(manager + 0x503644, sizeof(std::uint8_t)) &&
-        IsReadableMemory(manager + 0x503645, sizeof(std::uint8_t)) &&
-        IsReadableMemory(manager + 0x503646, sizeof(std::uint8_t)) &&
-        IsReadableMemory(manager + 0x5ca84c, sizeof(std::uint8_t)) &&
-        IsReadableMemory(manager + 0x5ca848, sizeof(float)) &&
-        IsReadableMemory(manager + 0x5ca858, sizeof(DWORD));
-    if (!can_read_runtime) {
-        return;
-    }
-
-    active_road_count = *reinterpret_cast<DWORD*>(manager + 0x501818);
-    active_road_phase = *reinterpret_cast<DWORD*>(manager + 0x50181c);
-    active_lane_phase = *reinterpret_cast<DWORD*>(manager + 0x501820);
-    next_spawn_time = *reinterpret_cast<float*>(manager + 0x503640);
-    spawn_pending = manager[0x503644];
-    spawn_scan_active = manager[0x503645];
-    force_refresh = manager[0x503646];
-    traffic_enabled = manager[0x5ca84c];
-    last_update_time = *reinterpret_cast<float*>(manager + 0x5ca848);
-    pending_vehicle_count = *reinterpret_cast<DWORD*>(manager + 0x5ca858);
-
-    bool interval_changed = false;
-    float target_next_spawn_time = next_spawn_time;
-    if (patch_spawn_interval &&
-        traffic_enabled != 0 &&
-        std::isfinite(next_spawn_time) &&
-        std::isfinite(last_update_time) &&
-        next_spawn_time > last_update_time &&
-        next_spawn_time > 0.0f &&
-        last_update_time > 0.0f) {
-        const float original_delta = next_spawn_time - last_update_time;
-        target_next_spawn_time = last_update_time + original_delta * g_traffic_spawn_interval_scale;
-        if (target_next_spawn_time < next_spawn_time) {
-            WriteMemory(manager + 0x503640, &target_next_spawn_time, sizeof(target_next_spawn_time));
-            interval_changed = true;
-        }
-    }
-
-    if (interval_changed) {
+    if (changed) {
         const LONG log_count = InterlockedIncrement(&g_traffic_runtime_log_count);
-        if (log_count <= 40) {
-            char interval_text[64] = {};
-            if (interval_changed) {
-                std::snprintf(
-                    interval_text,
-                    sizeof(interval_text),
-                    " -> %.3f",
-                    static_cast<double>(target_next_spawn_time)
-                );
-            }
-
+        if (log_count <= 8) {
             Log(
-                "TrafficRuntime: enabled=%u activeRoads=%lu roadPhase=%lu lanePhase=%lu pending=%lu spawnFlags=%u/%u/%u next=%.3f last=%.3f intervalScale=%.3f%s",
-                static_cast<unsigned>(traffic_enabled),
-                static_cast<unsigned long>(active_road_count),
-                static_cast<unsigned long>(active_road_phase),
-                static_cast<unsigned long>(active_lane_phase),
-                static_cast<unsigned long>(pending_vehicle_count),
-                static_cast<unsigned>(spawn_pending),
-                static_cast<unsigned>(spawn_scan_active),
-                static_cast<unsigned>(force_refresh),
-                static_cast<double>(next_spawn_time),
-                static_cast<double>(last_update_time),
-                static_cast<double>(g_traffic_spawn_interval_scale),
-                interval_text
+                "TrafficRuntime: candidateWindow source=%s scale=%.3f lateral %.3f -> %.3f forward %.3f -> %.3f",
+                source != nullptr ? source : "Loop",
+                static_cast<double>(g_traffic_candidate_window_scale),
+                static_cast<double>(original_lateral),
+                static_cast<double>(*lateral_window),
+                static_cast<double>(original_forward),
+                static_cast<double>(*forward_window)
             );
         }
     }
@@ -3832,7 +3645,7 @@ void PatchBinkImports(const ModuleRange& range)
 // a radius above ~360 m overflows the 21-entry stack array (see kTrafficCellWriteRva).
 alignas(16) std::int32_t g_traffic_cell_buffer[kTrafficCellCapacity * 2] = {};
 float g_traffic_radius_value = kTrafficStockRadius;
-float g_traffic_split_radius_value = kTrafficStockSplitRadius;
+float g_traffic_cutscene_radius_value = kTrafficStockCutsceneRadius;
 
 void ApplyTrafficRadiusPatch(const ModuleRange& range)
 {
@@ -3847,7 +3660,7 @@ void ApplyTrafficRadiusPatch(const ModuleRange& range)
         size_t size;
     };
     const DWORD radius_constant = static_cast<DWORD>(reinterpret_cast<std::uintptr_t>(range.base) + kTrafficRadiusConstantRva);
-    const DWORD split_constant = static_cast<DWORD>(reinterpret_cast<std::uintptr_t>(range.base) + kTrafficRadiusSplitConstantRva);
+    const DWORD cutscene_constant = static_cast<DWORD>(reinterpret_cast<std::uintptr_t>(range.base) + kTrafficRadiusCutsceneConstantRva);
     Site sites[] = {
         {kTrafficCellWriteRva, {0x8D, 0x84, 0xC4, 0xBC, 0x00, 0x00, 0x00}, 7},
         {kTrafficCellSortEndRva, {0x8D, 0x84, 0xC4, 0xC4, 0x00, 0x00, 0x00}, 7},
@@ -3855,10 +3668,10 @@ void ApplyTrafficRadiusPatch(const ModuleRange& range)
         {kTrafficCellLoopBeginRva, {0x8D, 0xBC, 0x24, 0xD0, 0x00, 0x00, 0x00}, 7},
         {kTrafficCellLoopEndRva, {0x8D, 0x84, 0xC4, 0xD0, 0x00, 0x00, 0x00}, 7},
         {kTrafficRadiusLoadRva, {0xF3, 0x0F, 0x10, 0x05, 0, 0, 0, 0}, 8},
-        {kTrafficRadiusSplitLoadRva, {0xF3, 0x0F, 0x10, 0x05, 0, 0, 0, 0}, 8},
+        {kTrafficRadiusCutsceneLoadRva, {0xF3, 0x0F, 0x10, 0x05, 0, 0, 0, 0}, 8},
     };
     std::memcpy(&sites[5].expected[4], &radius_constant, 4);
-    std::memcpy(&sites[6].expected[4], &split_constant, 4);
+    std::memcpy(&sites[6].expected[4], &cutscene_constant, 4);
 
     for (const Site& site : sites) {
         if (!IsRvaInRange(range, site.rva, site.size) ||
@@ -3876,10 +3689,10 @@ void ApplyTrafficRadiusPatch(const ModuleRange& range)
     }
 
     g_traffic_radius_value = g_traffic_spawn_radius;
-    g_traffic_split_radius_value = g_traffic_spawn_radius * (kTrafficStockSplitRadius / kTrafficStockRadius);
+    g_traffic_cutscene_radius_value = g_traffic_spawn_radius * (kTrafficStockCutsceneRadius / kTrafficStockRadius);
     const DWORD buffer = static_cast<DWORD>(reinterpret_cast<std::uintptr_t>(g_traffic_cell_buffer));
     const DWORD radius = static_cast<DWORD>(reinterpret_cast<std::uintptr_t>(&g_traffic_radius_value));
-    const DWORD split_radius = static_cast<DWORD>(reinterpret_cast<std::uintptr_t>(&g_traffic_split_radius_value));
+    const DWORD cutscene_radius = static_cast<DWORD>(reinterpret_cast<std::uintptr_t>(&g_traffic_cutscene_radius_value));
 
     // Cell list first, so the larger radius never runs with the stack array.
     std::uint8_t lea_scaled[7] = {0x8D, 0x04, 0xC5, 0, 0, 0, 0};   // lea eax,[eax*8+buffer]
@@ -3896,13 +3709,13 @@ void ApplyTrafficRadiusPatch(const ModuleRange& range)
         WriteMemory(range.base + kTrafficCellLoopEndRva, lea_scaled, sizeof(lea_scaled));
     ok = ok &&
         WriteMemory(range.base + kTrafficRadiusLoadRva + 4, &radius, sizeof(radius)) &&
-        WriteMemory(range.base + kTrafficRadiusSplitLoadRva + 4, &split_radius, sizeof(split_radius));
+        WriteMemory(range.base + kTrafficRadiusCutsceneLoadRva + 4, &cutscene_radius, sizeof(cutscene_radius));
     g_traffic_radius_patch_applied = ok;
     Log(
-        "TrafficRadius: %s road radius %.0f m (split %.0f m), cell list at 0x%p for %d cells",
+        "TrafficRadius: %s road radius %.0f m (cutscene %.0f m), cell list at 0x%p for %d cells",
         ok ? "patched" : "FAILED to patch",
         static_cast<double>(g_traffic_radius_value),
-        static_cast<double>(g_traffic_split_radius_value),
+        static_cast<double>(g_traffic_cutscene_radius_value),
         static_cast<void*>(g_traffic_cell_buffer),
         kTrafficCellCapacity
     );
@@ -4466,7 +4279,7 @@ void ApplyPatches()
     const ModuleRange exe = GetExeRange();
     Log("DSF Enhanced attached: exe=0x%p size=0x%lX", exe.base, static_cast<unsigned long>(exe.size));
     Log(
-        "Config: Log=%d RemoveVSync=%d BorderlessWindowed=%d SkipLegalScreen=%d SuppressUbisoftServerLostPrompt=%d Ultrawide=%d TargetAspect=%.6f FOVScaling=%d FOVScalar=%.6f CinematicDrawPatch=%d AnisotropicFiltering=%d ForceTrilinearFiltering=%d ForceHighestMip=%d TextureLODBias=%.3f LODDistanceScale=%.3f LODEngineThresholdScale=%.3f ImposterDrawDistance=%.3f InterestingVehicleMinDistanceScale=%.3f InterestingVehicleMaxDistanceScale=%.3f InterestingVehicleSlotCount=%d PreloadAllTrafficVehiclePools=%d TrafficCandidateWindowScale=%.3f TrafficSpawnIntervalScale=%.3f",
+        "Config: Log=%d RemoveVSync=%d BorderlessWindowed=%d SkipLegalScreen=%d SuppressUbisoftServerLostPrompt=%d Ultrawide=%d TargetAspect=%.6f FOVScaling=%d FOVScalar=%.6f CinematicDrawPatch=%d AnisotropicFiltering=%d ForceTrilinearFiltering=%d ForceHighestMip=%d TextureLODBias=%.3f LODDistanceScale=%.3f LODEngineThresholdScale=%.3f ImposterDrawDistance=%.3f InterestingVehicleMinDistanceScale=%.3f InterestingVehicleMaxDistanceScale=%.3f InterestingVehicleSlotCount=%d TrafficCandidateWindowScale=%.3f",
         g_log_enabled ? 1 : 0,
         g_remove_vsync ? 1 : 0,
         g_borderless_windowed ? 1 : 0,
@@ -4487,10 +4300,23 @@ void ApplyPatches()
         static_cast<double>(g_interesting_vehicle_min_distance_scale),
         static_cast<double>(g_interesting_vehicle_max_distance_scale),
         g_interesting_vehicle_slot_count,
-        g_preload_all_traffic_vehicle_pools ? 1 : 0,
-        static_cast<double>(g_traffic_candidate_window_scale),
-        static_cast<double>(g_traffic_spawn_interval_scale)
+        static_cast<double>(g_traffic_candidate_window_scale)
     );
+    if (g_retired_preload_all_traffic_vehicle_pools != 0) {
+        Log(
+            "Config: [Quality] PreloadAllTrafficVehiclePools=%d ignored (retired: targeted RoadAtlas and "
+            "CivilianTrafficManager::unstopped_lane_chains instead of vehicle pools)",
+            g_retired_preload_all_traffic_vehicle_pools
+        );
+    }
+    if (!std::isfinite(g_retired_traffic_spawn_interval_scale) ||
+        std::fabs(g_retired_traffic_spawn_interval_scale - 1.0f) > 0.001f) {
+        Log(
+            "Config: [Quality] TrafficSpawnIntervalScale=%.3f ignored (retired: targeted "
+            "CivilianTrafficManager::road_update_settle_time instead of a spawn interval)",
+            static_cast<double>(g_retired_traffic_spawn_interval_scale)
+        );
+    }
 
     PatchDirect3DCreate9Import(exe);
     PatchBinkImports(exe);
@@ -4548,7 +4374,6 @@ DWORD WINAPI InitThread(LPVOID)
             ApplyFovScalarPatch(exe, "Loop");
             ApplyImposterDrawDistancePatch(exe, "Loop");
             ApplyInterestingVehiclePatch(exe, "Loop");
-            ApplyTrafficVehiclePoolPreload(exe, "Loop");
             ApplyTrafficRuntimePatches(exe, "Loop");
         }
         Sleep(250);
