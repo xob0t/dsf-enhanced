@@ -148,7 +148,9 @@ def install(cfg: Config, plugin_dir: Path | None = None) -> None:
         tmp = map_file.with_name(map_file.name + ".worldlod-tmp")
         shutil.copyfile(packed, tmp)
         tmp.replace(map_file)
+    installed_plugin = False
     if plugin.needed(cfg.game_dir):
+        installed_plugin = True
         try:
             plugin.install(cfg.game_dir, manifest_path.parent, manifest, plugin_dir)
         finally:
@@ -169,6 +171,10 @@ def install(cfg: Config, plugin_dir: Path | None = None) -> None:
             f"{forza.relative_to(cfg.game_dir)} (the Forza car mod) is a version that keeps the new map from "
             "DSF Enhanced: the game shows its own map until you update the car mod"
         )
+    if not installed_plugin:
+        warn = plugin.world_base_mode_warning(cfg.game_dir)
+        if warn:
+            ui.note(warn)
     ui.note(f"To take it out again: {undo}")
 
 

@@ -8,17 +8,17 @@ as a shell face and overlaps it lies 2 mm in front of it, most within 10 cm in
 front or behind. Seen from upper Shift, hundreds of metres away, the depth
 buffer can't tell them apart and they flicker.
 
-So each placed model whose faces lie near a shell face (same facing, within 5
-degrees, overlapping it seen along its normal, every corner between offset
-behind and offset in front of its plane) is pushed out along that face's
-normal: by offset plus how far its deepest such face lies behind the shell. All
-of a model's vertices move by one translation when one fits every wall it
-touches; a model that wraps a building (faces on opposite walls) moves per
-vertex instead, each vertex pushed off the walls of the faces it belongs to,
-and vertices that share a position move together, so the model's pieces stay
-joined. A face that a push puts near another shell face asks to clear that one
-too (up to ROUNDS more tries), if it lay no further than offset behind it: no
-push exceeds 2 * offset.
+So each placed model whose faces lie near or cross a shell face (same facing,
+within 15 degrees, overlapping it seen along its normal, nearest corner between
+offset behind and offset in front of its plane) is pushed out along that face's
+normal: by offset plus how far its deepest such face lies behind the shell (at
+most 2 * offset). All of a model's vertices move by one translation when one
+fits every wall it touches; a model that wraps a building (faces on opposite
+walls) moves per vertex instead, each vertex pushed off the walls of the faces
+it belongs to, and vertices that share a position move together, so the model's
+pieces stay joined. A face that a push puts near or across another shell face
+asks to clear that one too (up to ROUNDS more tries), if it lay no further than
+2 * offset behind it, with every push capped at 2 * offset.
 
 Faces that repeat a shell face, or an earlier baked face of the same material,
 within DUPLICATE metres are left out of the bake.
@@ -39,7 +39,7 @@ CLUSTER = np.cos(np.radians(30))  # wall normals closer than this are one wall w
 WELD = 1e-3  # metres: vertices this close move together
 SLACK = 0.9  # a push this share of the one asked for is enough
 ROUNDS = 4  # times a translation is solved again with the faces it moved near another wall
-TOLERANCE = overlap.Tolerance(angle=5.0, overlap=0.01)
+TOLERANCE = overlap.Tolerance(angle=15.0, overlap=0.01)
 
 
 @dataclass
@@ -100,7 +100,7 @@ def plan(pieces: list[Piece], shells: Shells | None, offset: float, *, dedupe: b
     qi, ti, s, over = near
     live = alive[qi]
     qi, ti, s, over = qi[live], ti[live], s[live], over[live]
-    flagged = over & (s.min(1) >= -offset) & (s.max(1) < offset)
+    flagged = over & (s.min(1) >= -offset) & (s.min(1) < offset)
     instance = np.array([pieces[k].instance for k in planner.owner])
     for inst in np.unique(instance[qi[flagged]]):
         mine = instance[qi] == inst
@@ -179,7 +179,7 @@ class _Planner:
         behind it: no push exceeds 2 * offset."""
         pieces, ks, stats = self.pieces, self.members[instance], self.plan.stats
         normals = self.shells.triangles.normals[ti]
-        need = self.offset + np.maximum(0.0, -s.min(1))
+        need = np.minimum(2 * self.offset, self.offset + np.maximum(0.0, -s.min(1)))
         want = flagged.copy()
         # one translation for the whole model
         for _ in range(ROUNDS):
@@ -192,10 +192,10 @@ class _Planner:
                     self.plan.moves[k][:] = t
                 stats["models moved"] += 1
                 return
-            new = near & ~want & (s.min(1) >= -self.offset)  # pushes stay within 2 * offset
+            new = near & ~want & (s.min(1) >= -2 * self.offset)
             if not new.any():
                 break
-            need[new] = self.offset - s[new].min(1)
+            need[new] = np.minimum(2 * self.offset, self.offset - s[new].min(1))
             want |= new
         # per vertex: weld the model's vertices by position; each moves off the walls of its faces
         points = np.concatenate([pieces[k].points for k in ks])
@@ -205,10 +205,10 @@ class _Planner:
         corners = vertex[np.array([pieces[self.owner[q]].triangles[self.local[q]] + start[self.owner[q]] for q in qi])]
         for _ in range(ROUNDS):
             shift, stuck = _per_vertex(len(welded), corners, normals, need, want & (need > 0))
-            new = self._near_after(qi, ti, s, shift[corners]) & ~want & (s.min(1) >= -self.offset)
+            new = self._near_after(qi, ti, s, shift[corners]) & ~want & (s.min(1) >= -2 * self.offset)
             if not new.any():
                 break
-            need[new] = self.offset - s[new].min(1)
+            need[new] = np.minimum(2 * self.offset, self.offset - s[new].min(1))
             want |= new
         moved = shift[vertex]
         for k in ks:
@@ -221,7 +221,7 @@ class _Planner:
         move by corner_moves (P, 3, 3). Moving along a wall can make a face overlap a shell face it didn't."""
         normals = self.shells.triangles.normals[ti]
         after = s + np.einsum("pkj,pj->pk", corner_moves, normals)
-        near = (after.min(1) > -SLACK * self.offset) & (after.max(1) < SLACK * self.offset)
+        near = (after.min(1) > -SLACK * self.offset) & (after.min(1) < SLACK * self.offset)
         if near.any():
             moved = overlap.Triangles.of(self.tris.corners[qi[near]] + corner_moves[near])
             near[near] = overlap.overlap(

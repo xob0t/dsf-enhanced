@@ -505,3 +505,107 @@ worldlod adds.
 If it is picked up again: a bake option to drop the lower of two coplanar
 faces of the same model where one covers the other completely (the overlap
 stage already finds the pairs) would remove part of it without holes.
+
+## Street-level flicker fix (2026-12-25 / 2026-12-28)
+
+Re-examining the 2026-11-05 findings against the built archive, `Driver.exe`,
+and a follow-up driving session (`2026-12-27`) exposed four distinct issues:
+
+1. **Baked copy vs loaded `GEIR` detail.** While driving, `GEGR` terrain parts
+   are drawn in cells whose detailed `GEIR` region is already loaded and
+   drawing. Because `height_offset = +0.05 m` only shifts Y, every vertical
+   wall not pushed by `walls.py` (~70% of building detail; 17k-35.5k triangles
+   per downtown cell) sits at **0.000 m** normal distance from `GEIR`'s wall
+   with shifted UVs and far-technique shading.
+2. **Unloaded far cells at street-level `z_near = 0.15 m`.** Even with loaded
+   cells filtered out (`BASE FAR`), 227-600 terrain part calls/s while driving
+   are in unloaded cells 800-3,000 m away. In upper Shift `z_near` is ~108 m
+   (1 depth step = 1.2 mm at 1.5 km), so `wall_offset = 0.30 m` is 250 steps;
+   at street level `z_near` is 0.15 m, so 1 depth step is **40 cm at 1 km** and
+   **89 cm at 1.5 km**—larger than `wall_offset` and orders of magnitude larger
+   than the 106k intra-model building pairs (0-2 cm).
+3. **`ShiftRenderCache` (`DAT_00F10D76 = 1`) bypassing `EmitDrawMetadata`.**
+   `ShiftSector_BuildRecordResources` caches `GEGR` quadtree nodes via
+   `FUN_00BB67C0` and replays them directly via `ShiftRenderCache_FinalizeEntry`
+   (`0x00BB6DA0`) on cache hits without calling `ShiftSector_EmitDrawMetadata`,
+   so any per-draw filter was bypassed whenever a cached node hit.
+4. **Missed baked-vs-shell overlaps in `walls.py` (for upper Shift).**
+   `walls.py` only tested normals within `5°` and required all three corners in
+   `[-offset, offset)`, missing 1,016 shell pairs within 5 cm at `5-15°` and
+   2,040 straddling faces; retries stopped at `s.min >= -offset`.
+
+**Fix:**
+
+- **Keep stock terrain as `WLS` (`dsfworld/gegr.py`, `stages/bake.py`,
+  `formats/uid.py`).** Each replaced cell keeps an unmodified copy of its stock
+  `VertColourLowPolyTerrrain` submodel(s) under UID prefix `WLS`
+  (`0x2D574C53`), alongside the baked upper-Shift submodels (`WLD`,
+  `0x2D574C44`) and kept stock sea/trees (~2 MB total).
+- **Switch `WLD` vs `WLS` by Shift level with cache invalidation and stock
+  lightmap restoration (`src/world_base.inl`,
+  `[Quality] HideFarBakeWhereLoaded=1`).** Reads each rendering viewport's own
+  player Zap level (`sector + 0x04` / `ShiftRenderCache` key bit 31, populated
+  from `ShiftRenderOwner_GetActiveViewportIndexClamped` `0x697CF0` via
+  `ShiftRequest_Activate` `0x6B8A75` and `ShiftRequest_StoreActiveRenderConfig`
+  `0x6B94B0`) from `EngineSingleton` (`0xFE7228` -> `+0x678` player array,
+  stride `0xEE4`, `+0x39C` `PlayerZapState`, `+0x14` current / `+0x18`
+  requested), with per-player `g_cell_detail_drawn_at` timestamps and cache
+  generations so split-screen viewports operate independently without
+  cross-viewport interference. All 8 hook call sites are validated before
+  patching and installed atomically (with rollback on any failure).
+  - Stock maps incur zero `GEGR` cache evictions in normal modes (`0`/`3`)
+    unless debug mode `1`/`2` (`BASE NONE`/`BASE SHELLS`, tracked via
+    `g_world_base_debug_used`, e.g. via `F9` / `WorldBaseKey`) was used:
+    `GEGR` eviction and `BASE SHIFT` filtering are gated on
+    `g_worldlod_map_detected` (set on the first `WLD`/`WLS` submodel seen via
+    `g_ModelBoundsTable` `0x113A1F8` or enqueue).
+  - Older `worldlod` archives lacking `WLS` are handled per terrain part: while
+    driving (`level < 4`), `WLD` is skipped only in `loaded && drawn` cells and
+    kept in unloaded distant cells (avoiding terrain holes), with a one-time
+    log warning recommending a rebuild.
+  - At street level and low Shift (`level < 4`) on current `worldlod` maps:
+    - `ProxyEnqueueSubmodel` (`0x6BA880`, callers `0x6BABA6`/`0x6BAC1B`/`0x6BAC70`)
+      skips all `WLD` submodels everywhere, and also skips `WLS`
+      (`VertColourLowPolyTerrrain`) in `loaded && drawn` cells (where `GEIR`
+      already renders the detailed roads and hills, preventing `WLS` from poking
+      through under `worldlod`'s expanded `part.box`), keeping untouched stock
+      sea/trees in loaded cells and drawing `WLS` + stock sea/trees in unloaded
+      distant cells.
+    - `ProxyResolveLightmapParamBlock` (`0x6BB1A0` -> `0x6BA750`) restores each
+      terrain part's exact stock `part.trailer` (`model + 0x5C`, OR of non-`WLD`
+      flags — `0x1` or `0x5`, 0/408 mismatches) on a local copy whenever `WLD`
+      is skipped so `WLD`'s `0x02`/`0x08` building-lightmap bits don't bind
+      building lightmaps onto `WLS` terrain or stock sea/trees while driving.
+    - `ProxyRenderCacheFinalize` (`0x6BB960` -> `0xBB6DA0`) records
+      `g_cell_detail_drawn_at[player][cell]` for cached `GEIR` cells
+      (`(key & 0xFFFF) != 0xFFFF`, `col < 29`, `row < 64`, `player = key >> 31`)
+      only when at least one draw passes Driver.exe's visibility + LOD-mask
+      replay check (`0xBB72D0..0xBB72FA` before `DrawQueue_Push` `0xBB7301`);
+      uncached `GEIR` draws (`(flag & 0xFF) == 0`, normalizing `flag` to its
+      low byte to match `0x6BB1A8`) arm TLS post-enqueue tracking around the
+      real `ShiftSector_EmitDrawMetadata` call and stamp in
+      `ProxyEmitDrawMetadata` only if `ProxyEnqueueSubmodel` actually forwards
+      at least one submodel.
+    - `ProxyRenderCacheLookup` (`0x6BB535` -> `0xBB67C0`) evicts `GEGR` keys
+      (`(key & 0xFFFF) == 0xFFFF`) via `ShiftRenderCache_EvictEntry`
+      (`0xBB68B0`) before lookup while that viewport's player is driving on a
+      `worldlod` map so loaded/drawn cell changes take effect immediately.
+  - In upper Shift (`level 4-5`), it skips `WLS`, draws all `WLD` submodels +
+    stock sea/trees with the full baked `part.trailer`, and caches `GEGR`
+    normally (evicting once per mode/player-Shift generation change using a
+    Murmur3 `fmix32` hash of the full 32-bit `key` mixed with `cache`).
+  - Note on literal load/unload when entering/exiting a car: `dsf_DngcRegionLoader`
+    (`Engine+0x20C`, `0x5A5DF0..0x5A61A0`) loads `san_francisco.dngc`'s `GEGR`
+    chunk once during city startup (`ShiftTerrainManager_Initialize`). Because
+    `GEGR` holds all shared city materials, shaders, textures, building shells,
+    and props (~355 MB on disk with `worldlod`), unloading/reloading it on car
+    entry/exit is impractical; runtime filtering + stock `part.trailer`
+    restoration achieves the same street-level behavior with zero streaming
+    stall.
+- **Improved `walls.py` (`VERSION = 11`).** Widened `TOLERANCE.angle` to `15°`,
+  flagged faces with nearest corner in `[-offset, offset)`, and allowed retries
+  from `-2 * offset` (capped at `2 * offset`). Citywide across all 420 baked
+  cells, building-vs-shell pairs within 5 cm (`<= 15°`) dropped from 1,285 to
+  195 (-85%), straddling pairs from 2,040 to 263 (-87%), and the worst cell
+  from 631 (`R_570`) to 15 (`R_443`).
+

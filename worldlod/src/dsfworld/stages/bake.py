@@ -28,7 +28,7 @@ from dsfworld.world import World
 
 SECTIONS = ("game", "classes", "bake", "simplify")
 # Part of the cache key: raise when the bake or simplification output changes for the same settings.
-VERSION = 10
+VERSION = 11
 
 
 def output_dir(cfg: Config) -> Path:
@@ -222,11 +222,11 @@ def _bake_one(run: _Run, name: str) -> tuple[CellBake, dict] | None:
     part_uid, matrix = run.stock[centre]
     lod = world.library.parts[part_uid].finest_lod()
     replaced = _replaced(world, lod, run.settings.replace)
+    flags = dict(zip(lod.submodels, lod.flags, strict=True))
+    terrain = [(s, flags[s]) for s in lod.submodels if s in replaced]
     path = run.out / f"{name}.pkl"
     cached = None if run.force else _load(path, run.digest)
     if cached is None:
-        flags = dict(zip(lod.submodels, lod.flags, strict=True))
-        terrain = [(s, flags[s]) for s in lod.submodels if s in replaced]
         result, covered = bake_cell(
             world, name, matrix, stock_terrain=terrain, settings=run.settings, shells=run.shells
         )
@@ -240,7 +240,8 @@ def _bake_one(run: _Run, name: str) -> tuple[CellBake, dict] | None:
         }
         _save(path, cached)
     kept = [s for s in lod.submodels if s not in replaced or not cached["covered"]]
-    return CellBake(part_uid, cached["groups"], kept), cached
+    stock_groups = bake.copy_stock(world.library, terrain) if cached["covered"] and cached["groups"] else []
+    return CellBake(part_uid, cached["groups"], kept, stock_groups), cached
 
 
 def run(cfg: Config, world: World, *, force: bool = False) -> list[CellBake]:

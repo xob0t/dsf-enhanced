@@ -13,7 +13,8 @@ import struct
 
 from dsfworld.formats.archive import UID_HEADERS, Archive, walk
 
-PREFIX = 0x574C44  # "WLD"
+PREFIX = 0x574C44  # "WLD": baked upper-Shift submodels and buffers
+STOCK_PREFIX = 0x574C53  # "WLS": stock low-poly terrain copies kept for street-level driving
 
 
 def existing(a: Archive) -> set[int]:

@@ -12,7 +12,10 @@ import numpy as np
 
 from dsfworld import render
 from dsfworld.config import Config
+from dsfworld.formats.uid import STOCK_PREFIX
 from dsfworld.world import World, clip_to_box
+
+WLS_HIGH = (0x2D << 24) | STOCK_PREFIX
 
 
 def city_box(world: World) -> tuple[float, float, float, float]:
@@ -21,7 +24,7 @@ def city_box(world: World) -> tuple[float, float, float, float]:
 
 
 def draw(world: World, box, size: int, view: str, texture_size: int) -> tuple[np.ndarray, int]:
-    mesh = world.flatten(world.library, world.base_instances(), uv=True)
+    mesh = world.flatten(world.library, world.base_instances(), uv=True, skip_uid_high=WLS_HIGH)
     margin = (box[2] - box[0]) * (0.5 if view == "oblique" else 0.0)  # oblique also shows what lies north
     mesh = clip_to_box(mesh, (box[0], box[1], box[2], box[3] + margin))
     return render.render(mesh, box, size=size, view=view, textures=world.textures(texture_size)), len(mesh.triangles)

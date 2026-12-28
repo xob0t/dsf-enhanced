@@ -38,7 +38,7 @@ from dsfworld.bake import Group, position_slot, read_positions
 from dsfworld.formats import modl
 from dsfworld.formats.archive import Archive, gesi, kid, walk
 from dsfworld.formats.chnk import ENTRY_LIMIT, Entry, entry_size
-from dsfworld.formats.uid import Allocator
+from dsfworld.formats.uid import STOCK_PREFIX, Allocator
 
 DRSP_BUDGET = 2_600_000  # bytes, about the stock group size
 VERTEX_BUFFER_BUDGET = 2_000_000  # bytes of vertex data in one VXCK, so that it fits a group
@@ -48,7 +48,8 @@ VERTEX_BUFFER_BUDGET = 2_000_000  # bytes of vertex data in one VXCK, so that it
 class CellBake:
     part_uid: int  # stock part whose finest LOD gets the baked groups
     groups: list[Group]
-    keep: list[int] = field(default_factory=list)  # stock submodels of that LOD that stay
+    keep: list[int] = field(default_factory=list)  # stock submodels of that LOD that stay (sea, trees)
+    stock_groups: list[Group] = field(default_factory=list)  # replaced stock terrain kept under WLS UIDs for driving
 
 
 @dataclass
@@ -148,6 +149,7 @@ class _Writer:
 
     def __init__(self, a: Archive, gegr: Entry, uids: Allocator) -> None:
         self.a, self.uids = a, uids
+        self.stock_uids = Allocator(uids.taken, prefix=STOCK_PREFIX)
         self.templates = {kind: next(walk(gegr, kind)) for kind in KINDS}
         self.ixhd_tail = a.read(kid(self.templates["IXCK"], "IXHD"))[16:]
         self.macos = {a.uid(e): e for e in walk(gegr, "MACO")}
@@ -179,7 +181,8 @@ class _Writer:
         n_indices = 0
         t_sbmc = self.templates["SBMC"]
         full: list[tuple[int, _VertexBuffer]] = []
-        for g in cell.groups:
+        tagged = [(g, self.uids) for g in cell.groups] + [(g, self.stock_uids) for g in cell.stock_groups]
+        for g, alloc in tagged:
             material, pos_el = self.material(g), position_slot(g.elements)
             for verts, tris in g.chunks():
                 vb = vbs.get((g.stride, g.elements))
@@ -187,7 +190,7 @@ class _Writer:
                     if vb is not None:
                         full.append((g.stride, vb))
                     vb = vbs[g.stride, g.elements] = _VertexBuffer(self.uids.new(), g.decl)
-                sub = self.uids.new()
+                sub = alloc.new()
                 flat = tris.astype("<u2").ravel()
                 base = vb.add(verts, sub)
                 sbbh = struct.pack("<QQQQI12xQII8x", sub, material, vb.uid, 0, base, ib_uid, n_indices, len(flat))
