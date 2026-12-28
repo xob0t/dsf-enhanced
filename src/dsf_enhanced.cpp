@@ -51,9 +51,9 @@ bool g_traffic_diagnostics = false;
 float g_interesting_vehicle_min_distance_scale = 1.0f;
 float g_interesting_vehicle_max_distance_scale = 1.0f;
 int g_interesting_vehicle_slot_count = 0;
-bool g_preload_all_traffic_vehicle_pools = false;
+int g_retired_preload_all_traffic_vehicle_pools = 0;
 float g_traffic_candidate_window_scale = 1.0f;
-float g_traffic_spawn_interval_scale = 1.0f;
+float g_retired_traffic_spawn_interval_scale = 1.0f;
 bool g_skip_legal_screen = true;
 bool g_suppress_ubisoft_server_lost_prompt = true;
 bool g_updown_switches_maker = true;
@@ -245,15 +245,19 @@ constexpr DWORD kDrawQueueHeaderOffsets[] = {0x14, 0x980B0};
 constexpr DWORD kDrawQueuePushCallRvas[] = {0x007B5B4C, 0x007B5BB5, 0x007B7301};
 // The draw data behind the queue: two 4 MB frame arenas (headers at 0x19B0C9C and 0x19B0CB0, the
 // current one at 0x19B0CC4; {base, size, bottom offset, flag, top offset}), malloc'd at renderer
-// init (0xBAEF10). Most allocations from them are checked (0xBAEF80 fails when bottom passes top),
-// but the job-side draw path takes 64 bytes and more per draw through 0xBB78A0, which bumps the
-// bottom with no check: a frame of about 13,000 such draws wrote past the block (faults at 0xC2A59A
+// init (0xBAEF10), plus a temporary override header at 0x19B0C88 (pointer at 0x19B0CCC, set by
+// 0xBAF020 with the same layout and top = size) during ShiftRenderCache recording and copy. Most
+// allocations from them are checked (0xBAEF80 fails when bottom passes top), but both the job-side
+// draw path (0xBB78A0) and the Shift/world ShaderParamBlock path (0x6BA550) bump the bottom
+// atomically with no check: a frame of about 13,000 draws wrote past the block (faults at 0xC2A59A
 // from 0x6C21B2 and 0xC389A2 from 0x6C22F0), with or without a bigger queue. Draw data can't be
 // put anywhere else (the engine tells frame data from other data by its address, 0xBAF0C0), so the
-// arenas grow with the queue.
-constexpr DWORD kFrameArenaSizeRva = 0x007AEF1D;      // mov ebx, 0x400000 (each arena's size)
-constexpr DWORD kFrameArenaAllocRva = 0x007B78A0;     // the unchecked bump: (arena, size, align)
+// arenas grow with the queue and both unchecked bumps are bounded against arena[4].
+constexpr DWORD kFrameArenaSizeRva = 0x007AEF1D;        // mov ebx, 0x400000 (each arena's size)
+constexpr DWORD kFrameArenaAllocRva = 0x007B78A0;       // unchecked bump: (arena, size, align)
+constexpr DWORD kFrameArenaAllocAtomicRva = 0x002BA550; // unchecked bump: (size, align, use_temp_arena)
 constexpr DWORD kFrameArenaCurrentRva = 0x015B0CC4;
+constexpr DWORD kFrameArenaOverrideRva = 0x015B0CCC;    // &0x19B0C88 during ShiftRenderCache record/copy, else 0
 constexpr int kDrawQueueStockEntries = 16384;
 constexpr DWORD kFilterOutputStockBytes = 0x380000;
 constexpr DWORD kFrameArenaStockBytes = 0x400000;
@@ -262,11 +266,10 @@ constexpr DWORD kEngineSingletonRva = 0x00BE7228;
 constexpr DWORD kLodDirtyFlagRva = 0x00D8D6E0;
 constexpr DWORD kEngineSetLodThresholdRva = 0x002A4F40;
 constexpr DWORD kEngineGetLodThresholdRva = 0x002A4F70;
-constexpr DWORD kTrafficSettingsTableRva = 0x00BE7AC0;
-constexpr DWORD kTrafficApplySettingsVehiclePoolRva = 0x0024E2D0;
 constexpr DWORD kInterestingVehicleSetMinDistanceRva = 0x003EB3A0;
 constexpr DWORD kInterestingVehicleSetMaxDistanceRva = 0x003EB3C0;
 constexpr DWORD kInterestingVehicleSetSlotCountRva = 0x003EB3E0;
+// Read by CivilianTrafficManager_InsertVehicleIntoSlot (0x00770220).
 constexpr DWORD kTrafficCandidateLateralWindowRva = 0x00B2A278;
 constexpr DWORD kTrafficCandidateForwardWindowRva = 0x00B2A27C;
 constexpr DWORD kOriginalAspect16x9Bits = 0x3FE38E39;
@@ -274,14 +277,14 @@ constexpr DWORD kOriginalFovScalarBits = fovsites::kDegreesToRadiansBits;
 constexpr float kTrafficCandidateOriginalLateralWindow = 20.0f;
 constexpr float kTrafficCandidateOriginalForwardWindow = 6.0f;
 
-// Traffic road radius (research: draw-distance.md, plan A). 0x772800 builds the wanted road set
-// with 0x7723A0(list, position, radius); the radius comes from these two movss loads.
-constexpr DWORD kTrafficRadiusLoadRva = 0x00372A00;       // movss xmm0,[0xDE2344] 350 m (single player)
-constexpr DWORD kTrafficRadiusSplitLoadRva = 0x003729F6;  // movss xmm0,[0xDE2454] 256 m ([[engine+0x754]] != 0)
-constexpr DWORD kTrafficRadiusConstantRva = 0x009E2344;   // shared constants: never written
-constexpr DWORD kTrafficRadiusSplitConstantRva = 0x009E2454;
+// Traffic road radius (plan A). 0x772800 builds the wanted road set with 0x7723A0(list, position,
+// radius); the radius comes from these two movss loads.
+constexpr DWORD kTrafficRadiusLoadRva = 0x00372A00;          // movss xmm0,[0xDE2344] 350 m (normal gameplay)
+constexpr DWORD kTrafficRadiusCutsceneLoadRva = 0x003729F6;  // movss xmm0,[0xDE2454] 256 m ([[engine+0x754]] != 0, CutsceneDirector::active_scene)
+constexpr DWORD kTrafficRadiusConstantRva = 0x009E2344;      // shared constants: never written
+constexpr DWORD kTrafficRadiusCutsceneConstantRva = 0x009E2454;
 constexpr float kTrafficStockRadius = 350.0f;
-constexpr float kTrafficStockSplitRadius = 256.0f;
+constexpr float kTrafficStockCutsceneRadius = 256.0f;
 // 500 m: above it the traffic pools overflow at stock density. At 700 m the vehicle store
 // (500 cars, 0x77AA50) stayed full and the lane-carrier pool at manager+0x503648 (12,000 nodes of
 // 0x24 bytes, bump-allocated by 0x77BD30 with no bound check) ran into the vehicle store behind
@@ -326,7 +329,6 @@ using ImposterViewportConfigureRingFn = void (__thiscall*)(void*, int, float, fl
 using ImposterViewportUpdateCameraFn = void (__thiscall*)(void*, const void*, const void*, float, float);
 using InterestingVehicleSetDistanceFn = void (__thiscall*)(void*, float);
 using InterestingVehicleSetSlotCountFn = void (__thiscall*)(void*, int);
-using TrafficApplySettingsVehiclePoolFn = bool (__thiscall*)(void*, void*);
 using BinkOpenFn = void* (WINAPI*)(const char*, UINT);
 using BinkCloseFn = void (WINAPI*)(void*);
 
@@ -349,9 +351,6 @@ ImposterViewportConfigureRingFn g_real_imposter_configure_ring = nullptr;
 ImposterViewportUpdateCameraFn g_real_imposter_update_camera = nullptr;
 bool g_imposter_distance_patch_applied = false;
 volatile LONG g_traffic_runtime_log_count = 0;
-void* g_traffic_last_pool_manager = nullptr;
-bool g_traffic_vehicle_pools_preloaded = false;
-void* g_traffic_last_runtime_manager = nullptr;
 volatile LONG g_interesting_vehicle_log_count = 0;
 void* g_traffic_last_interesting_manager = nullptr;
 bool g_interesting_vehicle_patch_applied = false;
@@ -403,6 +402,8 @@ DWORD g_filter_output_logged_kb = 0;
 HANDLE g_draw_queue_marker = nullptr;
 DWORD g_frame_arena_bytes = 0;
 DWORD g_frame_arena_logged_mb = 0;
+DWORD* volatile* g_frame_arena_current_slot = nullptr;
+DWORD* volatile* g_frame_arena_override_slot = nullptr;
 void* g_error_message_update_continue = nullptr;
 volatile LONG g_ubisoft_server_lost_prompt_log_count = 0;
 
@@ -597,11 +598,11 @@ void LoadConfig()
         std::max(0.25f, std::min(g_interesting_vehicle_max_distance_scale, 16.0f));
     g_interesting_vehicle_slot_count =
         ClampInt(GetPrivateProfileIntA("Quality", "InterestingVehicleSlotCount", 0, ini_path), 0, 10);
-    g_preload_all_traffic_vehicle_pools = GetPrivateProfileIntA("Quality", "PreloadAllTrafficVehiclePools", 0, ini_path) != 0;
+    g_retired_preload_all_traffic_vehicle_pools =
+        GetPrivateProfileIntA("Quality", "PreloadAllTrafficVehiclePools", 0, ini_path);
     g_traffic_candidate_window_scale = ReadProfileFloat("Quality", "TrafficCandidateWindowScale", 1.0f, ini_path);
     g_traffic_candidate_window_scale = std::max(1.0f, std::min(g_traffic_candidate_window_scale, 16.0f));
-    g_traffic_spawn_interval_scale = ReadProfileFloat("Quality", "TrafficSpawnIntervalScale", 1.0f, ini_path);
-    g_traffic_spawn_interval_scale = std::max(0.05f, std::min(g_traffic_spawn_interval_scale, 1.0f));
+    g_retired_traffic_spawn_interval_scale = ReadProfileFloat("Quality", "TrafficSpawnIntervalScale", 1.0f, ini_path);
     g_skip_legal_screen = GetPrivateProfileIntA("Startup", "SkipLegalScreen", 1, ini_path) != 0;
     g_suppress_ubisoft_server_lost_prompt = GetPrivateProfileIntA("Startup", "SuppressUbisoftServerLostPrompt", 1, ini_path) != 0;
     g_updown_switches_maker = GetPrivateProfileIntA("Garage", "UpDownSwitchesMaker", 1, ini_path) != 0;
@@ -876,233 +877,51 @@ void ApplyInterestingVehiclePatch(const ModuleRange& range, const char* source)
     g_interesting_vehicle_patch_applied = min_ok && max_ok && slots_ok;
 }
 
-bool TryApplyTrafficSettingsVehiclePool(TrafficApplySettingsVehiclePoolFn apply_pool, void* manager, void* settings_record)
-{
-    if (apply_pool == nullptr || manager == nullptr || settings_record == nullptr) {
-        return false;
-    }
-
-    __try {
-        return apply_pool(manager, settings_record);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-
-void ApplyTrafficVehiclePoolPreload(const ModuleRange& range, const char* source)
-{
-    if (!g_preload_all_traffic_vehicle_pools) {
-        return;
-    }
-
-    if (!IsRvaInRange(range, kTrafficSettingsTableRva, sizeof(void*)) ||
-        !IsRvaInRange(range, kTrafficApplySettingsVehiclePoolRva, 1)) {
-        return;
-    }
-
-    std::uint8_t* engine = nullptr;
-    if (!ResolveEngineInstance(range, &engine) || engine == nullptr || !IsReadableMemory(engine + 0x758, sizeof(void*))) {
-        return;
-    }
-
-    auto* manager = *reinterpret_cast<std::uint8_t**>(engine + 0x758);
-    if (manager == nullptr || !IsReadableMemory(manager, sizeof(DWORD))) {
-        return;
-    }
-
-    if (manager != g_traffic_last_pool_manager) {
-        g_traffic_last_pool_manager = manager;
-        g_traffic_vehicle_pools_preloaded = false;
-        Log("TrafficPools: manager=0x%p from %s", manager, source != nullptr ? source : "Loop");
-    }
-
-    if (g_traffic_vehicle_pools_preloaded) {
-        return;
-    }
-
-    auto** table_slot = reinterpret_cast<std::uint8_t**>(range.base + kTrafficSettingsTableRva);
-    if (!IsReadableMemory(table_slot, sizeof(*table_slot))) {
-        return;
-    }
-
-    auto* table = *table_slot;
-    if (table == nullptr || !IsReadableMemory(table, 8)) {
-        return;
-    }
-
-    const int raw_count = *reinterpret_cast<int*>(table);
-    auto* records = *reinterpret_cast<std::uint8_t**>(table + 4);
-    const int count = ClampInt(raw_count, 0, 256);
-    if (records == nullptr || count == 0 || !IsReadableMemory(records, sizeof(DWORD))) {
-        return;
-    }
-
-    auto apply_pool = reinterpret_cast<TrafficApplySettingsVehiclePoolFn>(range.base + kTrafficApplySettingsVehiclePoolRva);
-    int applied = 0;
-    int failed = 0;
-    for (int index = 0; index < count; ++index) {
-        auto* record = records + index * 0x34;
-        if (!IsReadableMemory(record, 0x34)) {
-            ++failed;
-            continue;
-        }
-
-        if (TryApplyTrafficSettingsVehiclePool(apply_pool, manager, record)) {
-            ++applied;
-        } else {
-            ++failed;
-        }
-    }
-
-    Log(
-        "TrafficPools: table=0x%p records=0x%p count=%d applied=%d failed=%d",
-        table,
-        records,
-        count,
-        applied,
-        failed
-    );
-    g_traffic_vehicle_pools_preloaded = true;
-}
-
 void ApplyTrafficRuntimePatches(const ModuleRange& range, const char* source)
 {
-    const bool patch_candidate_window = g_traffic_candidate_window_scale > 1.001f;
-    const bool patch_spawn_interval = g_traffic_spawn_interval_scale < 0.999f;
-    if (!patch_candidate_window && !patch_spawn_interval) {
+    if (g_traffic_candidate_window_scale <= 1.001f) {
         return;
     }
 
-    if (patch_candidate_window &&
-        IsRvaInRange(range, kTrafficCandidateLateralWindowRva, sizeof(float)) &&
-        IsRvaInRange(range, kTrafficCandidateForwardWindowRva, sizeof(float))) {
-        auto* lateral_window = reinterpret_cast<float*>(range.base + kTrafficCandidateLateralWindowRva);
-        auto* forward_window = reinterpret_cast<float*>(range.base + kTrafficCandidateForwardWindowRva);
-        if (IsReadableMemory(lateral_window, sizeof(float)) &&
-            IsReadableMemory(forward_window, sizeof(float))) {
-            const float original_lateral = *lateral_window;
-            const float original_forward = *forward_window;
-            const float target_lateral = kTrafficCandidateOriginalLateralWindow * g_traffic_candidate_window_scale;
-            const float target_forward = kTrafficCandidateOriginalForwardWindow * g_traffic_candidate_window_scale;
-            if (std::fabs(original_lateral - target_lateral) > 0.001f) {
-                WriteMemory(lateral_window, &target_lateral, sizeof(target_lateral));
-            }
-            if (std::fabs(original_forward - target_forward) > 0.001f) {
-                WriteMemory(forward_window, &target_forward, sizeof(target_forward));
-            }
+    if (!IsRvaInRange(range, kTrafficCandidateLateralWindowRva, sizeof(float)) ||
+        !IsRvaInRange(range, kTrafficCandidateForwardWindowRva, sizeof(float))) {
+        return;
+    }
 
-            const LONG log_count = InterlockedIncrement(&g_traffic_runtime_log_count);
-            if (log_count <= 8) {
-                Log(
-                    "TrafficRuntime: candidateWindow source=%s scale=%.3f lateral %.3f -> %.3f forward %.3f -> %.3f",
-                    source != nullptr ? source : "Loop",
-                    static_cast<double>(g_traffic_candidate_window_scale),
-                    static_cast<double>(original_lateral),
-                    static_cast<double>(*lateral_window),
-                    static_cast<double>(original_forward),
-                    static_cast<double>(*forward_window)
-                );
-            }
+    auto* lateral_window = reinterpret_cast<float*>(range.base + kTrafficCandidateLateralWindowRva);
+    auto* forward_window = reinterpret_cast<float*>(range.base + kTrafficCandidateForwardWindowRva);
+    if (!IsReadableMemory(lateral_window, sizeof(float)) ||
+        !IsReadableMemory(forward_window, sizeof(float))) {
+        return;
+    }
+
+    const float original_lateral = *lateral_window;
+    const float original_forward = *forward_window;
+    const float target_lateral = kTrafficCandidateOriginalLateralWindow * g_traffic_candidate_window_scale;
+    const float target_forward = kTrafficCandidateOriginalForwardWindow * g_traffic_candidate_window_scale;
+    bool changed = false;
+    if (std::fabs(original_lateral - target_lateral) > 0.001f) {
+        if (WriteMemory(lateral_window, &target_lateral, sizeof(target_lateral))) {
+            changed = true;
+        }
+    }
+    if (std::fabs(original_forward - target_forward) > 0.001f) {
+        if (WriteMemory(forward_window, &target_forward, sizeof(target_forward))) {
+            changed = true;
         }
     }
 
-    std::uint8_t* engine = nullptr;
-    if (!ResolveEngineInstance(range, &engine) || engine == nullptr || !IsReadableMemory(engine + 0x758, sizeof(void*))) {
-        return;
-    }
-
-    auto* manager = *reinterpret_cast<std::uint8_t**>(engine + 0x758);
-    if (manager == nullptr || !IsReadableMemory(manager + 0x5ca854, sizeof(DWORD))) {
-        return;
-    }
-
-    if (manager != g_traffic_last_runtime_manager) {
-        g_traffic_last_runtime_manager = manager;
-        g_traffic_runtime_log_count = 0;
-        Log("TrafficRuntime: manager=0x%p from %s", manager, source != nullptr ? source : "Loop");
-    }
-
-    float next_spawn_time = 0.0f;
-    float last_update_time = 0.0f;
-    std::uint8_t traffic_enabled = 0;
-    std::uint8_t spawn_pending = 0;
-    std::uint8_t spawn_scan_active = 0;
-    std::uint8_t force_refresh = 0;
-    DWORD active_road_count = 0;
-    DWORD active_road_phase = 0;
-    DWORD active_lane_phase = 0;
-    DWORD pending_vehicle_count = 0;
-
-    const bool can_read_runtime =
-        IsReadableMemory(manager + 0x501818, sizeof(DWORD)) &&
-        IsReadableMemory(manager + 0x50181c, sizeof(DWORD)) &&
-        IsReadableMemory(manager + 0x501820, sizeof(DWORD)) &&
-        IsReadableMemory(manager + 0x503640, sizeof(float)) &&
-        IsReadableMemory(manager + 0x503644, sizeof(std::uint8_t)) &&
-        IsReadableMemory(manager + 0x503645, sizeof(std::uint8_t)) &&
-        IsReadableMemory(manager + 0x503646, sizeof(std::uint8_t)) &&
-        IsReadableMemory(manager + 0x5ca84c, sizeof(std::uint8_t)) &&
-        IsReadableMemory(manager + 0x5ca848, sizeof(float)) &&
-        IsReadableMemory(manager + 0x5ca858, sizeof(DWORD));
-    if (!can_read_runtime) {
-        return;
-    }
-
-    active_road_count = *reinterpret_cast<DWORD*>(manager + 0x501818);
-    active_road_phase = *reinterpret_cast<DWORD*>(manager + 0x50181c);
-    active_lane_phase = *reinterpret_cast<DWORD*>(manager + 0x501820);
-    next_spawn_time = *reinterpret_cast<float*>(manager + 0x503640);
-    spawn_pending = manager[0x503644];
-    spawn_scan_active = manager[0x503645];
-    force_refresh = manager[0x503646];
-    traffic_enabled = manager[0x5ca84c];
-    last_update_time = *reinterpret_cast<float*>(manager + 0x5ca848);
-    pending_vehicle_count = *reinterpret_cast<DWORD*>(manager + 0x5ca858);
-
-    bool interval_changed = false;
-    float target_next_spawn_time = next_spawn_time;
-    if (patch_spawn_interval &&
-        traffic_enabled != 0 &&
-        std::isfinite(next_spawn_time) &&
-        std::isfinite(last_update_time) &&
-        next_spawn_time > last_update_time &&
-        next_spawn_time > 0.0f &&
-        last_update_time > 0.0f) {
-        const float original_delta = next_spawn_time - last_update_time;
-        target_next_spawn_time = last_update_time + original_delta * g_traffic_spawn_interval_scale;
-        if (target_next_spawn_time < next_spawn_time) {
-            WriteMemory(manager + 0x503640, &target_next_spawn_time, sizeof(target_next_spawn_time));
-            interval_changed = true;
-        }
-    }
-
-    if (interval_changed) {
+    if (changed) {
         const LONG log_count = InterlockedIncrement(&g_traffic_runtime_log_count);
-        if (log_count <= 40) {
-            char interval_text[64] = {};
-            if (interval_changed) {
-                std::snprintf(
-                    interval_text,
-                    sizeof(interval_text),
-                    " -> %.3f",
-                    static_cast<double>(target_next_spawn_time)
-                );
-            }
-
+        if (log_count <= 8) {
             Log(
-                "TrafficRuntime: enabled=%u activeRoads=%lu roadPhase=%lu lanePhase=%lu pending=%lu spawnFlags=%u/%u/%u next=%.3f last=%.3f intervalScale=%.3f%s",
-                static_cast<unsigned>(traffic_enabled),
-                static_cast<unsigned long>(active_road_count),
-                static_cast<unsigned long>(active_road_phase),
-                static_cast<unsigned long>(active_lane_phase),
-                static_cast<unsigned long>(pending_vehicle_count),
-                static_cast<unsigned>(spawn_pending),
-                static_cast<unsigned>(spawn_scan_active),
-                static_cast<unsigned>(force_refresh),
-                static_cast<double>(next_spawn_time),
-                static_cast<double>(last_update_time),
-                static_cast<double>(g_traffic_spawn_interval_scale),
-                interval_text
+                "TrafficRuntime: candidateWindow source=%s scale=%.3f lateral %.3f -> %.3f forward %.3f -> %.3f",
+                source != nullptr ? source : "Loop",
+                static_cast<double>(g_traffic_candidate_window_scale),
+                static_cast<double>(original_lateral),
+                static_cast<double>(*lateral_window),
+                static_cast<double>(original_forward),
+                static_cast<double>(*forward_window)
             );
         }
     }
@@ -3390,33 +3209,64 @@ __declspec(naked) void ProxyDrawQueueJobBound()
     }
 }
 
-void __stdcall FrameArenaFull(DWORD arena_bytes)
+void FrameArenaFull(DWORD arena_bytes, bool is_override = false)
 {
+    if (is_override) {
+        Log("DrawQueue: Shift render cache scratch/override arena passed its %lu KB limit",
+            static_cast<unsigned long>(arena_bytes / 1024));
+        FatalAppExitA(0, "DSF Enhanced: the Shift render cache scratch arena is full.");
+        return;
+    }
     Log("DrawQueue: a frame's draw data passed its %lu KB arena; raise [Limits] DrawQueueEntries", static_cast<unsigned long>(arena_bytes / 1024));
     FatalAppExitA(0, "DSF Enhanced: a frame's draw data is full. Raise [Limits] DrawQueueEntries in dsf_enhanced.ini.");
 }
 
-// 0xBB78A0 with a bound: the bottom of the frame arena only moves while the allocation stays below
-// the arena's top, where 0xBA96B0 takes constant blocks from. The stock bump would write past the
-// arena or over those blocks; neither can be undone, and a draw can't do without its data, so a
-// full arena ends the game with a message, like the other [Limits].
-void* __cdecl BoundedFrameArenaAlloc(DWORD* arena, DWORD size, DWORD align)
+// Lock-free aligned bottom-up bump on a 20-byte FrameArena header {base, size, low_cursor, flag,
+// high_cursor}. Both main frame arenas (0x19B0C9C/0x19B0CB0) and the ShiftRenderCache override
+// arena (0x19B0C88, set by 0xBAF020 with high_cursor = size) share this layout. The bottom only
+// moves while the allocation stays below the arena's top (arena[4]), where 0xBA96B0/0x6BA4D0 take
+// top-down blocks from. Every caller dereferences the returned pointer unconditionally, so a full
+// arena ends the game cleanly rather than corrupting top-down blocks or heap memory.
+void* BoundedFrameArenaBump(DWORD* arena, DWORD size, DWORD align, bool is_override)
 {
     auto* bottom = reinterpret_cast<volatile LONG*>(arena + 2);
-    const DWORD mask = ~(align - 1);
+    const auto* top_ptr = reinterpret_cast<const volatile DWORD*>(arena + 4);
+    const DWORD align_m1 = align > 1 ? align - 1 : 0;
+    const DWORD mask = ~align_m1;
     LONG old = *bottom;
     for (;;) {
-        const DWORD aligned = (static_cast<DWORD>(old) + align - 1) & mask;
-        if (aligned + size > arena[4] || aligned + size < aligned) {
-            FrameArenaFull(arena[1]);
+        const DWORD cur = static_cast<DWORD>(old);
+        const DWORD aligned_sum = cur + align_m1;
+        const DWORD aligned = aligned_sum & mask;
+        const DWORD end = aligned + size;
+        const DWORD top = *top_ptr;
+        if (aligned_sum < cur || end < aligned || end > top) {
+            FrameArenaFull(arena[1], is_override);
             return nullptr;
         }
-        const LONG seen = InterlockedCompareExchange(bottom, static_cast<LONG>(aligned + size), old);
+        const LONG seen = InterlockedCompareExchange(bottom, static_cast<LONG>(end), old);
         if (seen == old) {
-            return reinterpret_cast<void*>(arena[0] + aligned);
+            return reinterpret_cast<void*>(*reinterpret_cast<const volatile DWORD*>(arena) + aligned);
         }
         old = seen;
     }
+}
+
+// 0xBB78A0 with a bound: (arena, size, align).
+void* __cdecl BoundedFrameArenaAlloc(DWORD* arena, DWORD size, DWORD align)
+{
+    return BoundedFrameArenaBump(arena, size, align, false);
+}
+
+// 0x6BA550 with a bound: (size, align, use_temp_arena). Selects g_FrameArenaOverride (0x19B0CCC)
+// when use_temp_arena != 0 and an override is active, else g_FrameArenaCurrent (0x19B0CC4).
+void* __cdecl BoundedFrameArenaAllocAlignedAtomic(DWORD size, DWORD align, std::uint8_t use_temp_arena)
+{
+    DWORD* const current = *g_frame_arena_current_slot;
+    DWORD* const override_arena = *g_frame_arena_override_slot;
+    const bool is_override = use_temp_arena != 0 && override_arena != nullptr;
+    DWORD* const arena = is_override ? override_arena : current;
+    return BoundedFrameArenaBump(arena, size, align, is_override);
 }
 
 // Both queues of every manager built get the bigger arrays; the manager's own ones go unused.
@@ -3532,7 +3382,7 @@ void ApplyDrawQueuePatch(const ModuleRange& range)
         kDrawQueuePushRva, kDrawQueueConstructCallRvas[0], kDrawQueueConstructCallRvas[1], kDrawQueueTrapRva,
         kDrawQueueTrapJumpRva, kDrawQueueJobBoundRva, kFilterOutputBeginRva, kFilterOutputEndRva,
         kDrawQueuePushCallRvas[0], kDrawQueuePushCallRvas[1], kDrawQueuePushCallRvas[2],
-        kFrameArenaSizeRva, kFrameArenaAllocRva,
+        kFrameArenaSizeRva, kFrameArenaAllocRva, kFrameArenaAllocAtomicRva,
     };
     for (const DWORD rva : sites) {
         if (!IsRvaInRange(range, rva, 10)) {
@@ -3540,8 +3390,12 @@ void ApplyDrawQueuePatch(const ModuleRange& range)
             return;
         }
     }
+    if (!IsRvaInRange(range, kFrameArenaAllocAtomicRva, 16)) {
+        Log("DrawQueue: site RVA 0x%08lX outside the loaded image; not patched", static_cast<unsigned long>(kFrameArenaAllocAtomicRva));
+        return;
+    }
     if (!IsRvaInRange(range, kDrawQueueHolderRva, 4) || !IsRvaInRange(range, kFilterOutputCursorRva, 4) ||
-        !IsRvaInRange(range, kFrameArenaCurrentRva, 4)) {
+        !IsRvaInRange(range, kFrameArenaCurrentRva, 4) || !IsRvaInRange(range, kFrameArenaOverrideRva, 4)) {
         Log("DrawQueue: queue holder outside the loaded image; not patched");
         return;
     }
@@ -3551,6 +3405,13 @@ void ApplyDrawQueuePatch(const ModuleRange& range)
     constexpr std::uint8_t job_bound_bytes[6] = {0x81, 0xFE, 0x00, 0x40, 0x00, 0x00};
     constexpr std::uint8_t arena_size_bytes[5] = {0xBB, 0x00, 0x00, 0x40, 0x00};
     constexpr std::uint8_t arena_alloc_bytes[8] = {0x53, 0x55, 0x56, 0x8B, 0x74, 0x24, 0x10, 0x57};
+    std::uint8_t arena_alloc_atomic_bytes[16] = {
+        0x51, 0xA1, 0, 0, 0, 0, 0x53, 0x55, 0x56, 0x8B, 0x35, 0, 0, 0, 0, 0x57,
+    };
+    const DWORD arena_current_slot = va(kFrameArenaCurrentRva);
+    const DWORD arena_override_slot = va(kFrameArenaOverrideRva);
+    std::memcpy(&arena_alloc_atomic_bytes[2], &arena_current_slot, 4);
+    std::memcpy(&arena_alloc_atomic_bytes[11], &arena_override_slot, 4);
     std::uint8_t output_begin_bytes[5] = {0xB8};
     std::uint8_t output_end_bytes[10] = {0xC7, 0x05};
     const DWORD output_area = va(kFilterOutputAreaRva);
@@ -3573,8 +3434,9 @@ void ApplyDrawQueuePatch(const ModuleRange& range)
                std::memcmp(range.base + kFilterOutputEndRva, output_end_bytes, sizeof(output_end_bytes)) != 0) {
         differs = "the filter output setup 0xBBC134/0xBBC143";
     } else if (std::memcmp(range.base + kFrameArenaSizeRva, arena_size_bytes, sizeof(arena_size_bytes)) != 0 ||
-               std::memcmp(range.base + kFrameArenaAllocRva, arena_alloc_bytes, sizeof(arena_alloc_bytes)) != 0) {
-        differs = "the frame arenas 0xBAEF1D/0xBB78A0";
+               std::memcmp(range.base + kFrameArenaAllocRva, arena_alloc_bytes, sizeof(arena_alloc_bytes)) != 0 ||
+               std::memcmp(range.base + kFrameArenaAllocAtomicRva, arena_alloc_atomic_bytes, sizeof(arena_alloc_atomic_bytes)) != 0) {
+        differs = "the frame arenas 0xBAEF1D/0xBB78A0/0x6BA550";
     }
     if (differs != nullptr) {
         Log("DrawQueue: unexpected bytes at %s; not patched", differs);
@@ -3602,11 +3464,14 @@ void ApplyDrawQueuePatch(const ModuleRange& range)
     g_frame_arena_bytes = static_cast<DWORD>((kFrameArenaStockBytes / kDrawQueueStockEntries * entries + 0xFFFF) & ~size_t{0xFFFF});
     g_draw_queue_capacity = g_draw_queue_test_entries > 0 ? g_draw_queue_test_entries : g_draw_queue_entries;
     g_draw_queue_construct = range.base + kDrawQueueConstructRva;
+    g_frame_arena_current_slot = reinterpret_cast<DWORD* volatile*>(range.base + kFrameArenaCurrentRva);
+    g_frame_arena_override_slot = reinterpret_cast<DWORD* volatile*>(range.base + kFrameArenaOverrideRva);
 
-    // The guard (the bounds of both appends and of the arena bump, the int3 skipped), the bigger
+    // The guard (the bounds of both appends and of both arena bumps, the int3 skipped), the bigger
     // arenas and the construct hooks first: each is safe on its own.
-    CodePatch guard[7] = {
+    CodePatch guard[8] = {
         MakeCodePatch(range.base + kFrameArenaAllocRva, 5),
+        MakeCodePatch(range.base + kFrameArenaAllocAtomicRva, 6),
         MakeCodePatch(range.base + kFrameArenaSizeRva, 5),
         MakeCodePatch(range.base + kDrawQueueTrapRva, 5),
         MakeCodePatch(range.base + kDrawQueuePushRva, 6),
@@ -3615,15 +3480,17 @@ void ApplyDrawQueuePatch(const ModuleRange& range)
         MakeCodePatch(range.base + kDrawQueueConstructCallRvas[1], 5),
     };
     SetRel32(guard[0], 0xE9, reinterpret_cast<const void*>(&BoundedFrameArenaAlloc));
-    SetDword(guard[1], 1, g_frame_arena_bytes);
-    SetRel32(guard[2], 0xE9, reinterpret_cast<const void*>(&ProxyDrawQueueFullSkip));
-    SetRel32(guard[3], 0xE9, reinterpret_cast<const void*>(&BoundedDrawQueuePush));
-    guard[3].patched[5] = 0x90;
-    SetRel32(guard[4], 0xE8, reinterpret_cast<const void*>(&ProxyDrawQueueJobBound));
+    SetRel32(guard[1], 0xE9, reinterpret_cast<const void*>(&BoundedFrameArenaAllocAlignedAtomic));
+    guard[1].patched[5] = 0x90;
+    SetDword(guard[2], 1, g_frame_arena_bytes);
+    SetRel32(guard[3], 0xE9, reinterpret_cast<const void*>(&ProxyDrawQueueFullSkip));
+    SetRel32(guard[4], 0xE9, reinterpret_cast<const void*>(&BoundedDrawQueuePush));
     guard[4].patched[5] = 0x90;
-    SetRel32(guard[5], 0xE8, reinterpret_cast<const void*>(&ProxyDrawQueueConstruct));
+    SetRel32(guard[5], 0xE8, reinterpret_cast<const void*>(&ProxyDrawQueueJobBound));
+    guard[5].patched[5] = 0x90;
     SetRel32(guard[6], 0xE8, reinterpret_cast<const void*>(&ProxyDrawQueueConstruct));
-    if (!WriteCodePatches(guard, 7, "guard")) {
+    SetRel32(guard[7], 0xE8, reinterpret_cast<const void*>(&ProxyDrawQueueConstruct));
+    if (!WriteCodePatches(guard, 8, "guard")) {
         g_draw_queue_capacity = 0;
         // A construct hook may have run before a later write failed, so the arrays stay.
         return;
@@ -3674,7 +3541,7 @@ void ApplyDrawQueuePatch(const ModuleRange& range)
     char marker[64] = {};
     std::snprintf(marker, sizeof(marker), "Local\\DSFEnhanced.DrawQueue.%lu", static_cast<unsigned long>(GetCurrentProcessId()));
     g_draw_queue_marker = CreateEventA(nullptr, TRUE, TRUE, marker);
-    Log("DrawQueue: full-queue guard on (0xBB5710 and 0x6C21F9 bounded, int3 0xBB5B5A skipped); marker %s", marker);
+    Log("DrawQueue: full-queue guard on (0xBB5710 and 0x6C21F9 bounded, 0xBB78A0 and 0x6BA550 arena bumps bounded, int3 0xBB5B5A skipped); marker %s", marker);
 }
 
 // The highest multiple of 1,024 a frame queue reached, from 8,192 up (pushes through 0xBB5710
@@ -3929,7 +3796,7 @@ void PatchBinkImports(const ModuleRange& range)
 // a radius above ~360 m overflows the 21-entry stack array (see kTrafficCellWriteRva).
 alignas(16) std::int32_t g_traffic_cell_buffer[kTrafficCellCapacity * 2] = {};
 float g_traffic_radius_value = kTrafficStockRadius;
-float g_traffic_split_radius_value = kTrafficStockSplitRadius;
+float g_traffic_cutscene_radius_value = kTrafficStockCutsceneRadius;
 
 void ApplyTrafficRadiusPatch(const ModuleRange& range)
 {
@@ -3944,7 +3811,7 @@ void ApplyTrafficRadiusPatch(const ModuleRange& range)
         size_t size;
     };
     const DWORD radius_constant = static_cast<DWORD>(reinterpret_cast<std::uintptr_t>(range.base) + kTrafficRadiusConstantRva);
-    const DWORD split_constant = static_cast<DWORD>(reinterpret_cast<std::uintptr_t>(range.base) + kTrafficRadiusSplitConstantRva);
+    const DWORD cutscene_constant = static_cast<DWORD>(reinterpret_cast<std::uintptr_t>(range.base) + kTrafficRadiusCutsceneConstantRva);
     Site sites[] = {
         {kTrafficCellWriteRva, {0x8D, 0x84, 0xC4, 0xBC, 0x00, 0x00, 0x00}, 7},
         {kTrafficCellSortEndRva, {0x8D, 0x84, 0xC4, 0xC4, 0x00, 0x00, 0x00}, 7},
@@ -3952,10 +3819,10 @@ void ApplyTrafficRadiusPatch(const ModuleRange& range)
         {kTrafficCellLoopBeginRva, {0x8D, 0xBC, 0x24, 0xD0, 0x00, 0x00, 0x00}, 7},
         {kTrafficCellLoopEndRva, {0x8D, 0x84, 0xC4, 0xD0, 0x00, 0x00, 0x00}, 7},
         {kTrafficRadiusLoadRva, {0xF3, 0x0F, 0x10, 0x05, 0, 0, 0, 0}, 8},
-        {kTrafficRadiusSplitLoadRva, {0xF3, 0x0F, 0x10, 0x05, 0, 0, 0, 0}, 8},
+        {kTrafficRadiusCutsceneLoadRva, {0xF3, 0x0F, 0x10, 0x05, 0, 0, 0, 0}, 8},
     };
     std::memcpy(&sites[5].expected[4], &radius_constant, 4);
-    std::memcpy(&sites[6].expected[4], &split_constant, 4);
+    std::memcpy(&sites[6].expected[4], &cutscene_constant, 4);
 
     for (const Site& site : sites) {
         if (!IsRvaInRange(range, site.rva, site.size) ||
@@ -3973,10 +3840,10 @@ void ApplyTrafficRadiusPatch(const ModuleRange& range)
     }
 
     g_traffic_radius_value = g_traffic_spawn_radius;
-    g_traffic_split_radius_value = g_traffic_spawn_radius * (kTrafficStockSplitRadius / kTrafficStockRadius);
+    g_traffic_cutscene_radius_value = g_traffic_spawn_radius * (kTrafficStockCutsceneRadius / kTrafficStockRadius);
     const DWORD buffer = static_cast<DWORD>(reinterpret_cast<std::uintptr_t>(g_traffic_cell_buffer));
     const DWORD radius = static_cast<DWORD>(reinterpret_cast<std::uintptr_t>(&g_traffic_radius_value));
-    const DWORD split_radius = static_cast<DWORD>(reinterpret_cast<std::uintptr_t>(&g_traffic_split_radius_value));
+    const DWORD cutscene_radius = static_cast<DWORD>(reinterpret_cast<std::uintptr_t>(&g_traffic_cutscene_radius_value));
 
     // Cell list first, so the larger radius never runs with the stack array.
     std::uint8_t lea_scaled[7] = {0x8D, 0x04, 0xC5, 0, 0, 0, 0};   // lea eax,[eax*8+buffer]
@@ -3993,13 +3860,13 @@ void ApplyTrafficRadiusPatch(const ModuleRange& range)
         WriteMemory(range.base + kTrafficCellLoopEndRva, lea_scaled, sizeof(lea_scaled));
     ok = ok &&
         WriteMemory(range.base + kTrafficRadiusLoadRva + 4, &radius, sizeof(radius)) &&
-        WriteMemory(range.base + kTrafficRadiusSplitLoadRva + 4, &split_radius, sizeof(split_radius));
+        WriteMemory(range.base + kTrafficRadiusCutsceneLoadRva + 4, &cutscene_radius, sizeof(cutscene_radius));
     g_traffic_radius_patch_applied = ok;
     Log(
-        "TrafficRadius: %s road radius %.0f m (split %.0f m), cell list at 0x%p for %d cells",
+        "TrafficRadius: %s road radius %.0f m (cutscene %.0f m), cell list at 0x%p for %d cells",
         ok ? "patched" : "FAILED to patch",
         static_cast<double>(g_traffic_radius_value),
-        static_cast<double>(g_traffic_split_radius_value),
+        static_cast<double>(g_traffic_cutscene_radius_value),
         static_cast<void*>(g_traffic_cell_buffer),
         kTrafficCellCapacity
     );
@@ -4563,7 +4430,7 @@ void ApplyPatches()
     const ModuleRange exe = GetExeRange();
     Log("DSF Enhanced attached: exe=0x%p size=0x%lX", exe.base, static_cast<unsigned long>(exe.size));
     Log(
-        "Config: Log=%d RemoveVSync=%d BorderlessWindowed=%d SkipLegalScreen=%d SuppressUbisoftServerLostPrompt=%d Ultrawide=%d TargetAspect=%.6f FOVScaling=%d FOVScalar=%.6f CinematicDrawPatch=%d AnisotropicFiltering=%d ForceTrilinearFiltering=%d ForceHighestMip=%d TextureLODBias=%.3f LODDistanceScale=%.3f LODEngineThresholdScale=%.3f ImposterDrawDistance=%.3f InterestingVehicleMinDistanceScale=%.3f InterestingVehicleMaxDistanceScale=%.3f InterestingVehicleSlotCount=%d PreloadAllTrafficVehiclePools=%d TrafficCandidateWindowScale=%.3f TrafficSpawnIntervalScale=%.3f",
+        "Config: Log=%d RemoveVSync=%d BorderlessWindowed=%d SkipLegalScreen=%d SuppressUbisoftServerLostPrompt=%d Ultrawide=%d TargetAspect=%.6f FOVScaling=%d FOVScalar=%.6f CinematicDrawPatch=%d AnisotropicFiltering=%d ForceTrilinearFiltering=%d ForceHighestMip=%d TextureLODBias=%.3f LODDistanceScale=%.3f LODEngineThresholdScale=%.3f ImposterDrawDistance=%.3f InterestingVehicleMinDistanceScale=%.3f InterestingVehicleMaxDistanceScale=%.3f InterestingVehicleSlotCount=%d TrafficCandidateWindowScale=%.3f",
         g_log_enabled ? 1 : 0,
         g_remove_vsync ? 1 : 0,
         g_borderless_windowed ? 1 : 0,
@@ -4584,10 +4451,23 @@ void ApplyPatches()
         static_cast<double>(g_interesting_vehicle_min_distance_scale),
         static_cast<double>(g_interesting_vehicle_max_distance_scale),
         g_interesting_vehicle_slot_count,
-        g_preload_all_traffic_vehicle_pools ? 1 : 0,
-        static_cast<double>(g_traffic_candidate_window_scale),
-        static_cast<double>(g_traffic_spawn_interval_scale)
+        static_cast<double>(g_traffic_candidate_window_scale)
     );
+    if (g_retired_preload_all_traffic_vehicle_pools != 0) {
+        Log(
+            "Config: [Quality] PreloadAllTrafficVehiclePools=%d ignored (retired: targeted RoadAtlas and "
+            "CivilianTrafficManager::unstopped_lane_chains instead of vehicle pools)",
+            g_retired_preload_all_traffic_vehicle_pools
+        );
+    }
+    if (!std::isfinite(g_retired_traffic_spawn_interval_scale) ||
+        std::fabs(g_retired_traffic_spawn_interval_scale - 1.0f) > 0.001f) {
+        Log(
+            "Config: [Quality] TrafficSpawnIntervalScale=%.3f ignored (retired: targeted "
+            "CivilianTrafficManager::road_update_settle_time instead of a spawn interval)",
+            static_cast<double>(g_retired_traffic_spawn_interval_scale)
+        );
+    }
 
     PatchDirect3DCreate9Import(exe);
     PatchBinkImports(exe);
@@ -4645,7 +4525,6 @@ DWORD WINAPI InitThread(LPVOID)
             ApplyAspectConstantPatch(exe, "Loop");
             ApplyFovScalarPatch(exe, "Loop");
             ApplyInterestingVehiclePatch(exe, "Loop");
-            ApplyTrafficVehiclePoolPreload(exe, "Loop");
             ApplyTrafficRuntimePatches(exe, "Loop");
         }
         Sleep(250);
