@@ -22,6 +22,7 @@
 #include "cinematic_fit.h"
 #include "dlss5_shared.h"
 #include "fov_sites.h"
+#include "imposter_distance.h"
 #include "vs_jitter_patch.h"
 #include "../dlss5/include/dsf_dlss5_pipe.h"
 #include "vk_min.h"
@@ -41,7 +42,7 @@ float g_texture_lod_bias = 0.0f;
 float g_lod_distance_scale = 1.0f;
 float g_lod_engine_threshold_scale = 0.25f;
 float g_map_detail_lod_threshold_scale = 1.0f;
-float g_imposter_draw_distance = 2800.0f;
+float g_imposter_draw_distance = -1.0f;
 float g_traffic_spawn_radius = 350.0f;
 float g_vehicle_lod_threshold_scale = 1.0f;
 bool g_vehicle_full_detail = false;
@@ -261,7 +262,6 @@ constexpr DWORD kEngineSingletonRva = 0x00BE7228;
 constexpr DWORD kLodDirtyFlagRva = 0x00D8D6E0;
 constexpr DWORD kEngineSetLodThresholdRva = 0x002A4F40;
 constexpr DWORD kEngineGetLodThresholdRva = 0x002A4F70;
-constexpr DWORD kImposterApplyDistanceRva = 0x002B3560;
 constexpr DWORD kTrafficSettingsTableRva = 0x00BE7AC0;
 constexpr DWORD kTrafficApplySettingsVehiclePoolRva = 0x0024E2D0;
 constexpr DWORD kInterestingVehicleSetMinDistanceRva = 0x003EB3A0;
@@ -322,7 +322,8 @@ using PresentFn = HRESULT (STDMETHODCALLTYPE*)(IDirect3DDevice9*, const RECT*, c
 using SetPixelShaderConstantFFn = HRESULT (STDMETHODCALLTYPE*)(IDirect3DDevice9*, UINT, const float*, UINT);
 using EngineSetLodThresholdFn = void (__thiscall*)(void*, int, int, float);
 using EngineGetLodThresholdFn = float (__thiscall*)(void*, int, int);
-using ImposterApplyDistanceFn = void (__thiscall*)(void*, float, float);
+using ImposterViewportConfigureRingFn = void (__thiscall*)(void*, int, float, float, float);
+using ImposterViewportUpdateCameraFn = void (__thiscall*)(void*, const void*, const void*, float, float);
 using InterestingVehicleSetDistanceFn = void (__thiscall*)(void*, float);
 using InterestingVehicleSetSlotCountFn = void (__thiscall*)(void*, int);
 using TrafficApplySettingsVehiclePoolFn = bool (__thiscall*)(void*, void*);
@@ -344,7 +345,8 @@ volatile LONG g_lod_distance_scale_log_count = 0;
 bool g_traffic_radius_patch_applied = false;
 volatile LONG g_present_count = 0;
 volatile LONG g_imposter_log_count = 0;
-void* g_imposter_last_manager = nullptr;
+ImposterViewportConfigureRingFn g_real_imposter_configure_ring = nullptr;
+ImposterViewportUpdateCameraFn g_real_imposter_update_camera = nullptr;
 bool g_imposter_distance_patch_applied = false;
 volatile LONG g_traffic_runtime_log_count = 0;
 void* g_traffic_last_pool_manager = nullptr;
@@ -582,8 +584,9 @@ void LoadConfig()
     g_map_detail_lod_threshold_scale = std::max(0.25f, std::min(g_map_detail_lod_threshold_scale, 8.0f));
     g_traffic_spawn_radius = ReadProfileFloat("Quality", "TrafficSpawnRadius", kTrafficStockRadius, ini_path);
     g_traffic_spawn_radius = std::max(kTrafficStockRadius, std::min(g_traffic_spawn_radius, kTrafficMaxRadius));
-    g_imposter_draw_distance = ReadProfileFloat("Quality", "ImposterDrawDistance", 2800.0f, ini_path);
-    g_imposter_draw_distance = std::max(-1.0f, std::min(g_imposter_draw_distance, 7000.0f));
+    g_imposter_draw_distance = imposterdistance::ClampConfigDistance(
+        ReadProfileFloat("Quality", "ImposterDrawDistance", -1.0f, ini_path)
+    );
     g_interesting_vehicle_min_distance_scale =
         ReadProfileFloat("Quality", "InterestingVehicleMinDistanceScale", 1.0f, ini_path);
     g_interesting_vehicle_min_distance_scale =
@@ -1385,120 +1388,214 @@ void ApplyLodThresholds(const ModuleRange& range, const char* source)
     }
 }
 
-bool ResolveImposterManager(const ModuleRange& range, void** out_manager)
+bool ReadImposterRing0State(void* viewport, int* out_vp_index, float* out_inner, float* out_outer)
 {
-    if (out_manager == nullptr) {
-        return false;
-    }
-    *out_manager = nullptr;
-
-    if (!IsRvaInRange(range, kEngineSingletonRva, sizeof(void*))) {
+    if (viewport == nullptr || out_vp_index == nullptr || out_inner == nullptr || out_outer == nullptr) {
         return false;
     }
 
-    auto** engine_slot = reinterpret_cast<std::uint8_t**>(range.base + kEngineSingletonRva);
-    if (!IsReadableMemory(engine_slot, sizeof(*engine_slot))) {
+    const auto* base = reinterpret_cast<const std::uint8_t*>(viewport);
+    if (base[imposterdistance::kIsInitializedOffset] == 0) {
         return false;
     }
 
-    std::uint8_t* engine = *engine_slot;
-    if (engine == nullptr || !IsReadableMemory(engine + 0x18, sizeof(void*))) {
+    const int ring_count = *reinterpret_cast<const int*>(base + imposterdistance::kRingCountOffset);
+    if (ring_count < 1) {
         return false;
     }
 
-    auto* imposter_manager = *reinterpret_cast<std::uint8_t**>(engine + 0x18);
-    if (imposter_manager == nullptr || !IsReadableMemory(imposter_manager, sizeof(void*))) {
-        return false;
-    }
-
-    *out_manager = imposter_manager;
+    *out_vp_index = *reinterpret_cast<const int*>(base + imposterdistance::kViewportIndexOffset);
+    *out_inner = *reinterpret_cast<const float*>(base + imposterdistance::kRing0InnerRadiusOffset);
+    *out_outer = *reinterpret_cast<const float*>(base + imposterdistance::kRing0OuterRadiusOffset);
     return true;
 }
 
-bool TryApplyImposterDistance(ImposterApplyDistanceFn apply_distance, void* bank, float base_distance, float draw_distance)
+void LogImposterRingApply(void* viewport, const char* source, int vp_index, float before_inner, float before_outer)
 {
-    if (apply_distance == nullptr || bank == nullptr) {
-        return false;
+    if (InterlockedIncrement(&g_imposter_log_count) > 16) {
+        return;
+    }
+    const auto* base = reinterpret_cast<const std::uint8_t*>(viewport);
+    const float after_inner = *reinterpret_cast<const float*>(base + imposterdistance::kRing0InnerRadiusOffset);
+    const float after_outer = *reinterpret_cast<const float*>(base + imposterdistance::kRing0OuterRadiusOffset);
+    const float fov_rad = *reinterpret_cast<const float*>(base + imposterdistance::kCurrentFovRadOffset);
+    Log(
+        "Imposter: vp=%d (%s) inner %.1f -> %.1f outer %.1f -> %.1f (fov=%.4f rad)",
+        vp_index,
+        source,
+        static_cast<double>(before_inner),
+        static_cast<double>(after_inner),
+        static_cast<double>(before_outer),
+        static_cast<double>(after_outer),
+        static_cast<double>(fov_rad)
+    );
+}
+
+// Render-thread hook on the sole call to ImposterViewport_UpdateCamera (0x0049C033 -> 0x006B35E0).
+// Applies ImposterDrawDistance via ImposterViewport_ConfigureRing (0x006B2F70) directly without
+// touching viewport->current_fov_rad (+0x43A8), and re-applies cleanly after viewport re-init.
+void __fastcall ProxyImposterUpdateCamera(
+    void* viewport,
+    void* /*edx*/,
+    const void* cam_world,
+    const void* cam_view_proj,
+    float cam_fov_rad,
+    float cam_aspect
+)
+{
+    if (g_real_imposter_configure_ring != nullptr) {
+        int vp_index = 0;
+        float current_inner = 0.0f;
+        float current_outer = 0.0f;
+        if (ReadImposterRing0State(viewport, &vp_index, &current_inner, &current_outer)) {
+            const imposterdistance::RingConfigurePlan plan =
+                imposterdistance::PlanUpdateCameraApply(current_inner, current_outer, g_imposter_draw_distance);
+            if (plan.apply) {
+                g_real_imposter_configure_ring(
+                    viewport,
+                    0,
+                    imposterdistance::kUnchanged,
+                    plan.near_dist,
+                    plan.far_dist
+                );
+                LogImposterRingApply(viewport, "UpdateCamera", vp_index, current_inner, current_outer);
+            }
+        }
     }
 
-    __try {
-        apply_distance(bank, base_distance, draw_distance);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
+    g_real_imposter_update_camera(viewport, cam_world, cam_view_proj, cam_fov_rad, cam_aspect);
+}
+
+// Render-thread hook on ring 0's ImposterViewport_ConfigureRing call inside 0x006B3560 (0x006B3582
+// -> 0x006B2F70). Keeps Camera_SetViewport, CutsceneWorldTrack_*, and FOV reconfigures pinned to
+// ImposterDrawDistance without redundant SetRadialBounds rebuilds or FOV clobbering.
+void __fastcall ProxyImposterConfigureRing(
+    void* viewport,
+    void* /*edx*/,
+    int ring_idx,
+    float fov_rad,
+    float near_dist,
+    float far_dist
+)
+{
+    int vp_index = 0;
+    float before_inner = 0.0f;
+    float before_outer = 0.0f;
+    bool should_log = false;
+
+    if (ring_idx == 0 && ReadImposterRing0State(viewport, &vp_index, &before_inner, &before_outer)) {
+        const imposterdistance::RingConfigurePlan plan = imposterdistance::FilterConfigureRingCall(
+            ring_idx,
+            before_inner,
+            before_outer,
+            near_dist,
+            far_dist,
+            g_imposter_draw_distance
+        );
+        near_dist = plan.near_dist;
+        far_dist = plan.far_dist;
+        should_log = plan.apply;
+    }
+
+    g_real_imposter_configure_ring(viewport, ring_idx, fov_rad, near_dist, far_dist);
+
+    if (should_log) {
+        LogImposterRingApply(viewport, "ConfigureRing", vp_index, before_inner, before_outer);
     }
 }
 
-void ApplyImposterDrawDistancePatch(const ModuleRange& range, const char* source)
+void ApplyImposterDrawDistancePatch(const ModuleRange& range)
 {
-    if (g_imposter_draw_distance < 0.0f) {
+    if (!imposterdistance::IsEnabled(g_imposter_draw_distance) || g_imposter_distance_patch_applied) {
         return;
     }
 
-    if (!IsRvaInRange(range, kImposterApplyDistanceRva, 1)) {
-        return;
-    }
+    struct CallHookSite
+    {
+        DWORD call_rva;
+        DWORD target_rva;
+        void* proxy;
+        const char* name;
+        std::uint8_t stock[5];
+    };
 
-    void* manager = nullptr;
-    if (!ResolveImposterManager(range, &manager)) {
-        const LONG count = InterlockedIncrement(&g_imposter_log_count);
-        if (count <= 3) {
-            Log("Imposter: manager not ready from %s", source != nullptr ? source : "Loop");
+    CallHookSite sites[2] = {
+        {
+            imposterdistance::kUpdateCameraCallRva,
+            imposterdistance::kUpdateCameraRva,
+            reinterpret_cast<void*>(&ProxyImposterUpdateCamera),
+            "ImposterViewport_UpdateCamera",
+            {}
+        },
+        {
+            imposterdistance::kConfigureRingCallRva,
+            imposterdistance::kConfigureRingRva,
+            reinterpret_cast<void*>(&ProxyImposterConfigureRing),
+            "ImposterViewport_ConfigureRing",
+            {}
+        },
+    };
+
+    for (auto& site : sites) {
+        if (!IsRvaInRange(range, site.call_rva, 5) || !IsRvaInRange(range, site.target_rva, 1)) {
+            Log("Imposter: %s site outside loaded image; not patched", site.name);
+            return;
         }
-        return;
-    }
-
-    if (manager != g_imposter_last_manager) {
-        g_imposter_last_manager = manager;
-        g_imposter_distance_patch_applied = false;
-        Log("Imposter: manager=0x%p from %s", manager, source != nullptr ? source : "Loop");
-    }
-
-    if (g_imposter_distance_patch_applied) {
-        return;
-    }
-
-    auto apply_distance = reinterpret_cast<ImposterApplyDistanceFn>(range.base + kImposterApplyDistanceRva);
-    auto* base = reinterpret_cast<std::uint8_t*>(manager);
-    constexpr int kBankCount = 2;
-    constexpr int kBankStride = 0x43F0;
-    constexpr int kActiveOffset = 0x43B9;
-    constexpr int kCountOffset = 0x43C4;
-    bool saw_active_bank = false;
-
-    for (int bank_index = 0; bank_index < kBankCount; ++bank_index) {
-        auto* bank = base + bank_index * kBankStride;
-        if (!IsReadableMemory(bank + kActiveOffset, 1) || !IsReadableMemory(bank + kCountOffset, sizeof(int))) {
-            continue;
+        auto* instruction = range.base + site.call_rva;
+        std::int32_t stock_relative = 0;
+        std::memcpy(&stock_relative, instruction + 1, sizeof(stock_relative));
+        if (instruction[0] != 0xE8 || instruction + 5 + stock_relative != range.base + site.target_rva) {
+            Log(
+                "Imposter: unexpected bytes at RVA 0x%08lX (%s); not patched",
+                static_cast<unsigned long>(site.call_rva),
+                site.name
+            );
+            return;
         }
+        std::memcpy(site.stock, instruction, sizeof(site.stock));
+    }
 
-        const bool active = bank[kActiveOffset] != 0;
-        const int raw_count = *reinterpret_cast<int*>(bank + kCountOffset);
-        Log(
-            "Imposter: bank=%d active=%d raw_count=%d",
-            bank_index,
-            active ? 1 : 0,
-            raw_count
+    g_real_imposter_update_camera =
+        reinterpret_cast<ImposterViewportUpdateCameraFn>(range.base + imposterdistance::kUpdateCameraRva);
+    g_real_imposter_configure_ring =
+        reinterpret_cast<ImposterViewportConfigureRingFn>(range.base + imposterdistance::kConfigureRingRva);
+
+    int patched = 0;
+    for (const auto& site : sites) {
+        auto* instruction = range.base + site.call_rva;
+        std::uint8_t patch[5] = {0xE8};
+        const auto relative = static_cast<std::int32_t>(
+            reinterpret_cast<std::uint8_t*>(site.proxy) - (instruction + 5)
         );
-
-        if (!active) {
-            continue;
+        std::memcpy(&patch[1], &relative, sizeof(relative));
+        if (!WriteMemory(instruction, patch, sizeof(patch))) {
+            break;
         }
-
-        saw_active_bank = true;
-        if (!TryApplyImposterDistance(apply_distance, bank, -1.0f, g_imposter_draw_distance)) {
-            Log("Imposter: native setter failed bank=%d draw=%.3f", bank_index, static_cast<double>(g_imposter_draw_distance));
-        } else {
-            Log("Imposter: native setter bank=%d base=-1.000 draw=%.3f", bank_index, static_cast<double>(g_imposter_draw_distance));
-        }
+        ++patched;
     }
 
-    if (!saw_active_bank) {
-        Log("Imposter: no active banks yet from %s, retrying", source != nullptr ? source : "Loop");
+    if (patched != 2) {
+        for (int i = 0; i < patched; ++i) {
+            WriteMemory(range.base + sites[i].call_rva, sites[i].stock, sizeof(sites[i].stock));
+        }
+        g_real_imposter_update_camera = nullptr;
+        g_real_imposter_configure_ring = nullptr;
+        Log(
+            "Imposter: failed to patch RVA 0x%08lX (%s); restored %d site(s)",
+            static_cast<unsigned long>(sites[patched].call_rva),
+            sites[patched].name,
+            patched
+        );
         return;
     }
 
     g_imposter_distance_patch_applied = true;
+    Log(
+        "Imposter: hooked UpdateCamera (RVA 0x%08lX) and ConfigureRing (RVA 0x%08lX) for ImposterDrawDistance=%.1f m",
+        static_cast<unsigned long>(imposterdistance::kUpdateCameraCallRva),
+        static_cast<unsigned long>(imposterdistance::kConfigureRingCallRva),
+        static_cast<double>(g_imposter_draw_distance)
+    );
 }
 
 bool PatchImportByName(const ModuleRange& range, const char* dll_name, const char* import_name, void* replacement, void** original)
@@ -4505,6 +4602,7 @@ void ApplyPatches()
     ApplyMovieDrawPatch(exe);
     ApplyAspectConstantPatch(exe, "Init");
     ApplyFovScalarPatch(exe, "Init");
+    ApplyImposterDrawDistancePatch(exe);
     ApplyTrafficRadiusPatch(exe);
     ApplyWorldBasePatch(exe);
     Log(
@@ -4546,7 +4644,6 @@ DWORD WINAPI InitThread(LPVOID)
         if (tick % 4 == 0) {
             ApplyAspectConstantPatch(exe, "Loop");
             ApplyFovScalarPatch(exe, "Loop");
-            ApplyImposterDrawDistancePatch(exe, "Loop");
             ApplyInterestingVehiclePatch(exe, "Loop");
             ApplyTrafficVehiclePoolPreload(exe, "Loop");
             ApplyTrafficRuntimePatches(exe, "Loop");
