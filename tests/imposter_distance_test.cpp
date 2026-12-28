@@ -1,7 +1,7 @@
 // Unit tests for ImposterDrawDistance ring planning (src/imposter_distance.h). Built and run by
 // build.ps1. With the path of Driver.exe 1.04 it also reads the file (never writes it) and checks
-// that both hooked call sites match the expected targets and that UpdateCamera has no other direct
-// call sites:
+// that all four hooked call sites match the expected targets and that UpdateCamera and
+// SetRingDistance have no other direct call sites:
 //   build\imposter_distance_test.exe "D:\Games\Driver San Francisco\Driver.exe"
 #include <cmath>
 #include <cstdint>
@@ -9,6 +9,7 @@
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <limits>
 #include <vector>
 
 #include "../src/imposter_distance.h"
@@ -45,8 +46,15 @@ std::uint16_t Read16(const std::vector<std::uint8_t>& data, std::size_t offset)
 void CheckConfigClamping()
 {
     using namespace imposterdistance;
+    const float kNan = std::numeric_limits<float>::quiet_NaN();
+    const float kPosInf = std::numeric_limits<float>::infinity();
+    const float kNegInf = -std::numeric_limits<float>::infinity();
+
     CHECK(!IsEnabled(-1.0f));
     CHECK(!IsEnabled(0.0f));
+    CHECK(!IsEnabled(kNan));
+    CHECK(!IsEnabled(kPosInf));
+    CHECK(!IsEnabled(kNegInf));
     CHECK(IsEnabled(1.0f));
     CHECK(IsEnabled(2800.0f));
 
@@ -56,6 +64,9 @@ void CheckConfigClamping()
     CHECK(Near(ClampConfigDistance(2800.0f), 2800.0f));
     CHECK(Near(ClampConfigDistance(7000.0f), 7000.0f));
     CHECK(Near(ClampConfigDistance(99999.0f), 7000.0f));
+    CHECK(Near(ClampConfigDistance(kNan), kUnchanged));
+    CHECK(Near(ClampConfigDistance(kPosInf), kUnchanged));
+    CHECK(Near(ClampConfigDistance(kNegInf), kUnchanged));
 }
 
 void CheckUpdateCameraPlan()
@@ -112,6 +123,35 @@ void CheckUpdateCameraPlan()
         CHECK(p.apply);
         CHECK(Near(p.near_dist, 7000.0f));
         CHECK(Near(p.far_dist, kUnchanged));
+    }
+
+    // Non-finite runtime radii must be repaired rather than silently skipped.
+    const float kNan = std::numeric_limits<float>::quiet_NaN();
+    const float kPosInf = std::numeric_limits<float>::infinity();
+    const float kNegInf = -std::numeric_limits<float>::infinity();
+    for (float bad : {kNan, kPosInf, kNegInf}) {
+        {
+            const RingConfigurePlan p = PlanUpdateCameraApply(bad, 20000.0f, 2800.0f);
+            CHECK(p.apply);
+            CHECK(Near(p.near_dist, 2800.0f));
+            CHECK(Near(p.far_dist, kUnchanged));
+        }
+        {
+            const RingConfigurePlan p = PlanUpdateCameraApply(2800.0f, bad, 2800.0f);
+            CHECK(p.apply);
+            CHECK(Near(p.near_dist, kUnchanged));
+            CHECK(Near(p.far_dist, 3300.0f));
+        }
+        {
+            const RingConfigurePlan p = PlanUpdateCameraApply(bad, bad, 2800.0f);
+            CHECK(p.apply);
+            CHECK(Near(p.near_dist, 2800.0f));
+            CHECK(Near(p.far_dist, 3300.0f));
+        }
+        {
+            const RingConfigurePlan p = PlanUpdateCameraApply(700.0f, 20000.0f, bad);
+            CHECK(!p.apply);
+        }
     }
 }
 
@@ -183,6 +223,55 @@ void CheckConfigureRingFilter()
         CHECK(Near(p.near_dist, kUnchanged));
         CHECK(Near(p.far_dist, 25000.0f));
     }
+
+    // Non-finite runtime or caller radii are repaired or dropped safely.
+    const float kNan = std::numeric_limits<float>::quiet_NaN();
+    const float kPosInf = std::numeric_limits<float>::infinity();
+    const float kNegInf = -std::numeric_limits<float>::infinity();
+    for (float bad : {kNan, kPosInf, kNegInf}) {
+        // Non-finite current_inner -> force target_inner.
+        {
+            const RingConfigurePlan p = FilterConfigureRingCall(0, bad, 20000.0f, -1.0f, -1.0f, 2800.0f);
+            CHECK(p.apply);
+            CHECK(Near(p.near_dist, 2800.0f));
+            CHECK(Near(p.far_dist, -1.0f));
+        }
+        // Non-finite current_outer with unchanged caller_far -> clamp up to target + 500.
+        {
+            const RingConfigurePlan p = FilterConfigureRingCall(0, 2800.0f, bad, -1.0f, -1.0f, 2800.0f);
+            CHECK(p.apply);
+            CHECK(Near(p.near_dist, kUnchanged));
+            CHECK(Near(p.far_dist, 3300.0f));
+        }
+        // Valid current_outer with non-finite caller_far -> drop caller_far to unchanged (-1).
+        {
+            const RingConfigurePlan p = FilterConfigureRingCall(0, 2800.0f, 20000.0f, -1.0f, bad, 2800.0f);
+            CHECK(!p.apply);
+            CHECK(Near(p.near_dist, kUnchanged));
+            CHECK(Near(p.far_dist, kUnchanged));
+        }
+        // Non-finite current_outer AND non-finite caller_far -> repair to target + 500.
+        {
+            const RingConfigurePlan p = FilterConfigureRingCall(0, 2800.0f, bad, -1.0f, bad, 2800.0f);
+            CHECK(p.apply);
+            CHECK(Near(p.near_dist, kUnchanged));
+            CHECK(Near(p.far_dist, 3300.0f));
+        }
+        // Non-finite current_outer with valid caller_far -> allow caller's valid far_dist.
+        {
+            const RingConfigurePlan p = FilterConfigureRingCall(0, 2800.0f, bad, -1.0f, 20000.0f, 2800.0f);
+            CHECK(!p.apply);
+            CHECK(Near(p.near_dist, kUnchanged));
+            CHECK(Near(p.far_dist, 20000.0f));
+        }
+        // Non-finite target_inner -> treated as disabled, passes through untouched.
+        {
+            const RingConfigurePlan p = FilterConfigureRingCall(0, 700.0f, 20000.0f, 700.0f, -1.0f, bad);
+            CHECK(!p.apply);
+            CHECK(Near(p.near_dist, 700.0f));
+            CHECK(Near(p.far_dist, -1.0f));
+        }
+    }
 }
 
 bool LoadImage(
@@ -246,29 +335,44 @@ void CheckGame(const char* path)
     CHECK(text_rva != 0 && text_size != 0);
 
     auto check_call = [&](std::uint32_t call_rva, std::uint32_t target_rva) {
-        CHECK(call_rva + 5 <= image.size());
+        CHECK(call_rva + 8 <= image.size());
         CHECK(image[call_rva] == 0xE8);
         const auto rel = static_cast<std::int32_t>(Read32(image, call_rva + 1));
         CHECK(static_cast<std::uint32_t>(call_rva + 5 + rel) == target_rva);
     };
 
+    check_call(kRenderFrameGetViewportCallRva, kGetViewportRva);
     check_call(kUpdateCameraCallRva, kUpdateCameraRva);
     check_call(kConfigureRingCallRva, kConfigureRingRva);
+    check_call(kLuaSetDistanceCallRva, kSetRingDistanceRva);
 
-    // Verify kUpdateCameraCallRva is the sole direct call/jmp to ImposterViewport_UpdateCamera.
+    // Verify kUpdateCameraCallRva is the sole direct call/jmp to ImposterViewport_UpdateCamera,
+    // and kLuaSetDistanceCallRva is the sole direct call/jmp to ImposterViewport_SetRingDistance.
     int update_camera_callers = 0;
+    int set_ring_distance_callers = 0;
     for (std::uint32_t rva = text_rva; rva + 5 <= text_rva + text_size; ++rva) {
         if (image[rva] == 0xE8 || image[rva] == 0xE9) {
             const auto rel = static_cast<std::int32_t>(Read32(image, rva + 1));
-            if (static_cast<std::uint32_t>(rva + 5 + rel) == kUpdateCameraRva) {
+            const std::uint32_t target = static_cast<std::uint32_t>(rva + 5 + rel);
+            if (target == kUpdateCameraRva) {
                 ++update_camera_callers;
                 CHECK(rva == kUpdateCameraCallRva);
+            }
+            if (target == kSetRingDistanceRva) {
+                ++set_ring_distance_callers;
+                CHECK(rva == kLuaSetDistanceCallRva);
             }
         }
     }
     CHECK(update_camera_callers == 1);
-    std::printf("Driver.exe: verified UpdateCamera call (0x%08X) and ConfigureRing call (0x%08X)\n",
-        kImageBase + kUpdateCameraCallRva, kImageBase + kConfigureRingCallRva);
+    CHECK(set_ring_distance_callers == 1);
+    std::printf(
+        "Driver.exe: verified GetViewport (0x%08X), UpdateCamera (0x%08X), ConfigureRing (0x%08X), and LuaSetDistance (0x%08X)\n",
+        kImageBase + kRenderFrameGetViewportCallRva,
+        kImageBase + kUpdateCameraCallRva,
+        kImageBase + kConfigureRingCallRva,
+        kImageBase + kLuaSetDistanceCallRva
+    );
 }
 
 } // namespace

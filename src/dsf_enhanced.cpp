@@ -325,8 +325,10 @@ using PresentFn = HRESULT (STDMETHODCALLTYPE*)(IDirect3DDevice9*, const RECT*, c
 using SetPixelShaderConstantFFn = HRESULT (STDMETHODCALLTYPE*)(IDirect3DDevice9*, UINT, const float*, UINT);
 using EngineSetLodThresholdFn = void (__thiscall*)(void*, int, int, float);
 using EngineGetLodThresholdFn = float (__thiscall*)(void*, int, int);
+using ImposterManagerGetViewportFn = void* (__thiscall*)(void*, int);
 using ImposterViewportConfigureRingFn = void (__thiscall*)(void*, int, float, float, float);
 using ImposterViewportUpdateCameraFn = void (__thiscall*)(void*, const void*, const void*, float, float);
+using ImposterViewportSetRingDistanceFn = void (__thiscall*)(void*, int, float);
 using InterestingVehicleSetDistanceFn = void (__thiscall*)(void*, float);
 using InterestingVehicleSetSlotCountFn = void (__thiscall*)(void*, int);
 using BinkOpenFn = void* (WINAPI*)(const char*, UINT);
@@ -347,8 +349,10 @@ volatile LONG g_lod_distance_scale_log_count = 0;
 bool g_traffic_radius_patch_applied = false;
 volatile LONG g_present_count = 0;
 volatile LONG g_imposter_log_count = 0;
+ImposterManagerGetViewportFn g_real_imposter_get_viewport = nullptr;
 ImposterViewportConfigureRingFn g_real_imposter_configure_ring = nullptr;
 ImposterViewportUpdateCameraFn g_real_imposter_update_camera = nullptr;
+ImposterViewportSetRingDistanceFn g_real_imposter_set_ring_distance = nullptr;
 bool g_imposter_distance_patch_applied = false;
 volatile LONG g_traffic_runtime_log_count = 0;
 volatile LONG g_interesting_vehicle_log_count = 0;
@@ -643,6 +647,34 @@ bool WriteMemory(void* address, const void* data, size_t size)
 
     DWORD ignored = 0;
     VirtualProtect(address, size, old_protect, &ignored);
+    return true;
+}
+
+// Atomically replaces 5 bytes at `address` using an 8-byte CAS (preserving the trailing 3 bytes)
+// so concurrent threads executing the target code never observe a torn 5-byte call instruction.
+bool WriteMemoryAtomic5(void* address, const std::uint8_t patch[5])
+{
+    DWORD old_protect = 0;
+    if (!VirtualProtect(address, 8, PAGE_EXECUTE_READWRITE, &old_protect)) {
+        return false;
+    }
+
+    auto* target = reinterpret_cast<volatile LONGLONG*>(address);
+    for (;;) {
+        const LONGLONG current = InterlockedCompareExchange64(target, 0, 0);
+        std::uint8_t updated_bytes[8];
+        std::memcpy(updated_bytes, &current, sizeof(updated_bytes));
+        std::memcpy(updated_bytes, patch, 5);
+        LONGLONG updated = 0;
+        std::memcpy(&updated, updated_bytes, sizeof(updated));
+        if (updated == current || InterlockedCompareExchange64(target, updated, current) == current) {
+            break;
+        }
+    }
+    FlushInstructionCache(GetCurrentProcess(), address, 8);
+
+    DWORD ignored = 0;
+    VirtualProtect(address, 8, old_protect, &ignored);
     return true;
 }
 
@@ -1250,9 +1282,45 @@ void LogImposterRingApply(void* viewport, const char* source, int vp_index, floa
     );
 }
 
+void EnsureImposterRing0Distance(void* viewport, const char* source)
+{
+    if (g_real_imposter_configure_ring == nullptr) {
+        return;
+    }
+    int vp_index = 0;
+    float current_inner = 0.0f;
+    float current_outer = 0.0f;
+    if (!ReadImposterRing0State(viewport, &vp_index, &current_inner, &current_outer)) {
+        return;
+    }
+    const imposterdistance::RingConfigurePlan plan =
+        imposterdistance::PlanUpdateCameraApply(current_inner, current_outer, g_imposter_draw_distance);
+    if (plan.apply) {
+        g_real_imposter_configure_ring(
+            viewport,
+            0,
+            imposterdistance::kUnchanged,
+            plan.near_dist,
+            plan.far_dist
+        );
+        LogImposterRingApply(viewport, source, vp_index, current_inner, current_outer);
+    }
+}
+
+// Render-thread hook on ImposterManager_GetViewport inside ShiftMap_RenderFrame (0x0049BD77 ->
+// 0x006B24F0). Every path reaching 0x0049BDBF (where ShiftMap_RenderFrame reads
+// ring[0].inner_radius to clamp the world render far clip and enable imposters) passes through
+// this call immediately beforehand, eliminating any 1-frame discrepancy after viewport re-init.
+void* __fastcall ProxyImposterRenderFrameGetViewport(void* mgr, void* /*edx*/, int vp_idx)
+{
+    void* viewport = g_real_imposter_get_viewport(mgr, vp_idx);
+    EnsureImposterRing0Distance(viewport, "RenderFrame");
+    return viewport;
+}
+
 // Render-thread hook on the sole call to ImposterViewport_UpdateCamera (0x0049C033 -> 0x006B35E0).
-// Applies ImposterDrawDistance via ImposterViewport_ConfigureRing (0x006B2F70) directly without
-// touching viewport->current_fov_rad (+0x43A8), and re-applies cleanly after viewport re-init.
+// Covers the 0x0049BB43 -> 0x0049BFCE path that skips 0x0049BD77, while remaining a cheap no-op
+// when RenderFrame already updated ring 0.
 void __fastcall ProxyImposterUpdateCamera(
     void* viewport,
     void* /*edx*/,
@@ -1262,26 +1330,7 @@ void __fastcall ProxyImposterUpdateCamera(
     float cam_aspect
 )
 {
-    if (g_real_imposter_configure_ring != nullptr) {
-        int vp_index = 0;
-        float current_inner = 0.0f;
-        float current_outer = 0.0f;
-        if (ReadImposterRing0State(viewport, &vp_index, &current_inner, &current_outer)) {
-            const imposterdistance::RingConfigurePlan plan =
-                imposterdistance::PlanUpdateCameraApply(current_inner, current_outer, g_imposter_draw_distance);
-            if (plan.apply) {
-                g_real_imposter_configure_ring(
-                    viewport,
-                    0,
-                    imposterdistance::kUnchanged,
-                    plan.near_dist,
-                    plan.far_dist
-                );
-                LogImposterRingApply(viewport, "UpdateCamera", vp_index, current_inner, current_outer);
-            }
-        }
-    }
-
+    EnsureImposterRing0Distance(viewport, "UpdateCamera");
     g_real_imposter_update_camera(viewport, cam_world, cam_view_proj, cam_fov_rad, cam_aspect);
 }
 
@@ -1323,6 +1372,42 @@ void __fastcall ProxyImposterConfigureRing(
     }
 }
 
+// Hook on the sole call to ImposterViewport_SetRingDistance (0x006418F1 -> 0x006B2C40) from Lua
+// Imposters.SetDistance, which otherwise calls ImposterRing_SetRadialBounds (0x006B4240) directly
+// and bypasses 0x006B3560 / ConfigureRing. Keeps ring 0 pinned to ImposterDrawDistance and
+// preserves the 500 m minimum ring depth via ConfigureRing.
+void __fastcall ProxyImposterSetRingDistance(
+    void* viewport,
+    void* /*edx*/,
+    int ring_idx,
+    float inner_radius
+)
+{
+    if (ring_idx == 0 && imposterdistance::IsEnabled(g_imposter_draw_distance) &&
+        g_real_imposter_configure_ring != nullptr) {
+        int vp_index = 0;
+        float current_inner = 0.0f;
+        float current_outer = 0.0f;
+        if (ReadImposterRing0State(viewport, &vp_index, &current_inner, &current_outer)) {
+            const imposterdistance::RingConfigurePlan plan =
+                imposterdistance::PlanUpdateCameraApply(current_inner, current_outer, g_imposter_draw_distance);
+            if (plan.apply) {
+                g_real_imposter_configure_ring(
+                    viewport,
+                    0,
+                    imposterdistance::kUnchanged,
+                    plan.near_dist,
+                    plan.far_dist
+                );
+                LogImposterRingApply(viewport, "LuaSetDistance", vp_index, current_inner, current_outer);
+            }
+            return;
+        }
+    }
+
+    g_real_imposter_set_ring_distance(viewport, ring_idx, inner_radius);
+}
+
 void ApplyImposterDrawDistancePatch(const ModuleRange& range)
 {
     if (!imposterdistance::IsEnabled(g_imposter_draw_distance) || g_imposter_distance_patch_applied) {
@@ -1338,7 +1423,14 @@ void ApplyImposterDrawDistancePatch(const ModuleRange& range)
         std::uint8_t stock[5];
     };
 
-    CallHookSite sites[2] = {
+    CallHookSite sites[] = {
+        {
+            imposterdistance::kRenderFrameGetViewportCallRva,
+            imposterdistance::kGetViewportRva,
+            reinterpret_cast<void*>(&ProxyImposterRenderFrameGetViewport),
+            "ShiftMap_RenderFrame::GetViewport",
+            {}
+        },
         {
             imposterdistance::kUpdateCameraCallRva,
             imposterdistance::kUpdateCameraRva,
@@ -1353,10 +1445,19 @@ void ApplyImposterDrawDistancePatch(const ModuleRange& range)
             "ImposterViewport_ConfigureRing",
             {}
         },
+        {
+            imposterdistance::kLuaSetDistanceCallRva,
+            imposterdistance::kSetRingDistanceRva,
+            reinterpret_cast<void*>(&ProxyImposterSetRingDistance),
+            "Lua_Imposters_SetDistance",
+            {}
+        },
     };
+    constexpr int kSiteCount = static_cast<int>(sizeof(sites) / sizeof(sites[0]));
 
     for (auto& site : sites) {
-        if (!IsRvaInRange(range, site.call_rva, 5) || !IsRvaInRange(range, site.target_rva, 1)) {
+        // Require 8 bytes in range because WriteMemoryAtomic5 performs an 8-byte CAS.
+        if (!IsRvaInRange(range, site.call_rva, 8) || !IsRvaInRange(range, site.target_rva, 1)) {
             Log("Imposter: %s site outside loaded image; not patched", site.name);
             return;
         }
@@ -1374,10 +1475,17 @@ void ApplyImposterDrawDistancePatch(const ModuleRange& range)
         std::memcpy(site.stock, instruction, sizeof(site.stock));
     }
 
+    // Populate all original target pointers before installing any hook and retain them for the
+    // plugin lifetime so a concurrently executing or surviving hook never dereferences null even
+    // if a partial rollback fails.
+    g_real_imposter_get_viewport =
+        reinterpret_cast<ImposterManagerGetViewportFn>(range.base + imposterdistance::kGetViewportRva);
     g_real_imposter_update_camera =
         reinterpret_cast<ImposterViewportUpdateCameraFn>(range.base + imposterdistance::kUpdateCameraRva);
     g_real_imposter_configure_ring =
         reinterpret_cast<ImposterViewportConfigureRingFn>(range.base + imposterdistance::kConfigureRingRva);
+    g_real_imposter_set_ring_distance =
+        reinterpret_cast<ImposterViewportSetRingDistanceFn>(range.base + imposterdistance::kSetRingDistanceRva);
 
     int patched = 0;
     for (const auto& site : sites) {
@@ -1387,32 +1495,54 @@ void ApplyImposterDrawDistancePatch(const ModuleRange& range)
             reinterpret_cast<std::uint8_t*>(site.proxy) - (instruction + 5)
         );
         std::memcpy(&patch[1], &relative, sizeof(relative));
-        if (!WriteMemory(instruction, patch, sizeof(patch))) {
+        if (!WriteMemoryAtomic5(instruction, patch)) {
             break;
         }
         ++patched;
     }
 
-    if (patched != 2) {
+    if (patched != kSiteCount) {
+        int restored = 0;
+        int failed_restores = 0;
         for (int i = 0; i < patched; ++i) {
-            WriteMemory(range.base + sites[i].call_rva, sites[i].stock, sizeof(sites[i].stock));
+            if (WriteMemoryAtomic5(range.base + sites[i].call_rva, sites[i].stock)) {
+                ++restored;
+            } else {
+                ++failed_restores;
+                Log(
+                    "Imposter: rollback failed for RVA 0x%08lX (%s)",
+                    static_cast<unsigned long>(sites[i].call_rva),
+                    sites[i].name
+                );
+            }
         }
-        g_real_imposter_update_camera = nullptr;
-        g_real_imposter_configure_ring = nullptr;
-        Log(
-            "Imposter: failed to patch RVA 0x%08lX (%s); restored %d site(s)",
-            static_cast<unsigned long>(sites[patched].call_rva),
-            sites[patched].name,
-            patched
-        );
+        if (failed_restores == 0) {
+            Log(
+                "Imposter: failed to patch RVA 0x%08lX (%s); rolled back all %d site(s)",
+                static_cast<unsigned long>(sites[patched].call_rva),
+                sites[patched].name,
+                restored
+            );
+        } else {
+            Log(
+                "Imposter: failed to patch RVA 0x%08lX (%s); rollback restored %d/%d site(s) (%d site(s) remain hooked)",
+                static_cast<unsigned long>(sites[patched].call_rva),
+                sites[patched].name,
+                restored,
+                patched,
+                failed_restores
+            );
+        }
         return;
     }
 
     g_imposter_distance_patch_applied = true;
     Log(
-        "Imposter: hooked UpdateCamera (RVA 0x%08lX) and ConfigureRing (RVA 0x%08lX) for ImposterDrawDistance=%.1f m",
+        "Imposter: hooked GetViewport (RVA 0x%08lX), UpdateCamera (RVA 0x%08lX), ConfigureRing (RVA 0x%08lX), and LuaSetDistance (RVA 0x%08lX) for ImposterDrawDistance=%.1f m",
+        static_cast<unsigned long>(imposterdistance::kRenderFrameGetViewportCallRva),
         static_cast<unsigned long>(imposterdistance::kUpdateCameraCallRva),
         static_cast<unsigned long>(imposterdistance::kConfigureRingCallRva),
+        static_cast<unsigned long>(imposterdistance::kLuaSetDistanceCallRva),
         static_cast<double>(g_imposter_draw_distance)
     );
 }
